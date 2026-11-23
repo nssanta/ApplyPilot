@@ -119,12 +119,14 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
 def scan(query: str, area: int = 113, page: int = 0, only_remote: bool = False,
          timeout: float = 20.0, session: requests.Session | None = None,
          date_from: str | None = None, max_attempts: int = 2,
-         request_budget: int | None = None, order_by: str = "relevance") -> ScanResult:
+         request_budget: int | None = None, order_by: str = "relevance",
+         search_field: str | None = "vacancy_name") -> ScanResult:
     if order_by not in {"relevance", "publication_time"}:
         raise ValueError("order_by must be relevance or publication_time")
     params: dict[str, Any] = {"text": query, "area": area, "page": page,
-                              "items_on_page": 50, "search_field": "vacancy_name",
-                              "order_by": order_by}
+                              "items_on_page": 50, "order_by": order_by}
+    if search_field and str(search_field).lower() != "all":
+        params["search_field"] = str(search_field)
     if only_remote:
         params["schedule"] = "remote"
     if date_from:
@@ -189,7 +191,8 @@ def scan_many(queries: Iterable[str], areas: Iterable[int], max_pages: int = 1,
               pause_seconds: float = 1.0,
               request_budget: int | None = None,
               order_by: str = "relevance",
-              deadline: float | None = None) -> tuple[list[dict[str, Any]], list[ScanSegment]]:
+              deadline: float | None = None,
+              search_field: str | None = "vacancy_name") -> tuple[list[dict[str, Any]], list[ScanSegment]]:
     """Сканирует ограниченную матрицу запросов, регионов и страниц с диагностикой сегментов.
 
     ``request_budget`` ограничивает реальные поисковые HTTP-запросы, а не число
@@ -243,7 +246,8 @@ def scan_many(queries: Iterable[str], areas: Iterable[int], max_pages: int = 1,
                     if elapsed < pause_seconds:
                         time.sleep(pause_seconds - elapsed)
                 result = scan(query, area, page, only_remote, session=client, date_from=date_from,
-                              request_budget=remaining_requests, order_by=order_by)
+                              request_budget=remaining_requests, order_by=order_by,
+                              search_field=search_field)
                 last_request_at = time.monotonic()
                 pages_used += 1
                 requests_used += result.requests

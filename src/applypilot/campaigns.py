@@ -309,6 +309,7 @@ def run_campaign(config: AppConfig, track: str, profile: dict[str, Any], search:
                     "pages": spec["pages"], "remote": spec["remote"],
                     "date_from": spec["date_from"], "pause_seconds": 1.0,
                     "request_budget": remaining, "order_by": order_by,
+                    "search_field": spec["search"].get("search_field", "vacancy_name"),
                     "start_pages": start_pages or {},
                     "deadline": (time.monotonic() + float(pass_seconds)
                                  if pass_seconds and pass_seconds > 0 else None),

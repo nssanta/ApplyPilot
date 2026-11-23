@@ -71,6 +71,7 @@ class HhSearchAdapter:
             "pause_seconds": pause, "order_by": order,
             "deadline": filters.get("deadline"),
             "session": filters.get("session"),
+            "search_field": filters.get("search_field", "vacancy_name"),
         }
         remaining = budget
         unique: dict[str, dict[str, Any]] = {}
