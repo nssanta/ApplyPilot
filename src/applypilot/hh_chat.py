@@ -558,9 +558,17 @@ def _bot_state(page) -> dict:
     """Latest robot question and its quick-reply buttons on a chatik page."""
     body = page.locator("body").inner_text()
     options = page.evaluate(_OPTIONS_JS)
-    tail = body.rsplit("Робот-рекрутер", 1)[-1] if "Робот-рекрутер" in body else ""
-    lines = [line.strip() for line in tail.splitlines() if line.strip()]
-    question = next((line for line in lines if line not in options and not re.fullmatch(r"\d{1,2}:\d{2}", line)), "")
+    if "Робот-рекрутер" in body:
+        tail = body.rsplit("Робот-рекрутер", 1)[-1]
+        lines = [line.strip() for line in tail.splitlines() if line.strip()]
+        question = next((line for line in lines if line not in options and not re.fullmatch(r"\d{1,2}:\d{2}", line)), "")
+    elif options:
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        while lines and (lines[-1] in options or re.fullmatch(r"\d{1,2}:\d{2}", lines[-1])):
+            lines.pop()
+        question = lines[-1] if lines else ""
+    else:
+        question = ""
     return {"question": question, "options": options}
 
 
@@ -585,7 +593,7 @@ def chat_choose(config, thread_id: str, question: str, option: str) -> dict:
         page.goto(_CHAT_URL.format(thread_id=thread_id), wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(2000)
         before = _bot_state(page)
-        if " ".join(before["question"].split()) != " ".join(str(question).split()):
+        if " ".join(before["question"].split()) != " ".join(str(question or "").split()):
             return {"status": "question_changed", "clicked": False, **before}
         buttons = page.get_by_role("button", name=option, exact=True)
         if buttons.count() != 1 or option not in before["options"]:

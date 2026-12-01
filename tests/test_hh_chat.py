@@ -374,6 +374,14 @@ def test_bot_state_reads_latest_robot_question_and_buttons():
         "Проект\nПолная занятость", ["Проект", "Полная занятость"])
     state = _bot_state(page)
     assert state == {"question": "Какой формат подходит?", "options": ["Проект", "Полная занятость"]}
+    hh_bot_page = _FakeBotPage(
+        "hh.ru\nЗдравствуйте!\nЕсть ли у вас опыт работы Fullstack Engineer от 4х лет?\n\n09:35\nДа\nНет",
+        ["Да", "Нет"],
+    )
+    assert _bot_state(hh_bot_page) == {
+        "question": "Есть ли у вас опыт работы Fullstack Engineer от 4х лет?",
+        "options": ["Да", "Нет"],
+    }
     assert _bot_state(_FakeBotPage("Обычный чат без бота", []))["question"] == ""
 
 
@@ -389,3 +397,26 @@ def test_chat_choose_requires_send_flag_and_confirm(tmp_path):
     service.enable_chat_send = True
     with pytest.raises(ValueError):
         service.chat_choose("1", "Вопрос?", "Да", confirm=False)
+    with pytest.raises(ValueError):
+        service.chat_choose("1", "", "", confirm=True)
+
+
+def test_chat_choose_allows_empty_question_when_bot_question_is_empty(monkeypatch):
+    from applypilot import hh_chat
+    from applypilot.mcp_server import Service
+
+    seen = {}
+
+    def fake_choose(_config, thread_id, question, option):
+        seen["args"] = (thread_id, question, option)
+        return {"status": "success", "clicked": True}
+
+    monkeypatch.setattr(hh_chat, "chat_choose", fake_choose)
+    service = Service.__new__(Service)
+    service.enable_chat_send = True
+    service.config = object()
+    import threading
+    service.lock = threading.Lock()
+    result = service.chat_choose("5820480307", "", "Нет", confirm=True)
+    assert result == {"status": "success", "clicked": True}
+    assert seen["args"] == ("5820480307", "", "Нет")

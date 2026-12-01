@@ -662,7 +662,7 @@ class Service:
         with self.lock:
             return bounded(chat_options(self.config, thread_id))
 
-    def chat_choose(self, thread_id: str, question: str, option: str,
+    def chat_choose(self, thread_id: str, question: str = "", option: str = "",
                     confirm: bool = False) -> dict[str, Any]:
         from .hh_chat import chat_choose
 
@@ -670,8 +670,8 @@ class Service:
             raise ValueError("Chat choose requires startup flag --enable-chat-send")
         if confirm is not True:
             raise ValueError("Chat choose requires confirm=true")
-        if not str(option).strip() or not str(question).strip():
-            raise ValueError("question and option are required")
+        if not str(option).strip():
+            raise ValueError("option is required")
         with self.lock:
             return bounded(chat_choose(self.config, thread_id, question, option))
 
