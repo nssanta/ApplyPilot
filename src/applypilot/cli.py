@@ -58,7 +58,7 @@ from .screen import (
     screen_vacancies,
 )
 from .session import check_session, login, save_state, validate_state
-from .storage import Store
+from .storage import AUTO_APPROVAL_REASON, Store
 from .templates import create_template, list_templates
 
 PRESET_CHOICES = tuple(ROLE_PRESETS)
@@ -121,6 +121,18 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", action="store_true", help="вывести отчёт JSON")
     doctor.add_argument("--db", help="путь к SQLite (чтение только)")
     doctor.add_argument("--save", help="сохранить JSON-отчёт в файл")
+
+    recalculate = sub.add_parser(
+        "recalculate",
+        help="пересчитать решения всей БД новым кодом Этапов 1–3 (с инвариантом APPROVED)",
+    )
+    recalculate.add_argument("--dry-run", action="store_true",
+                             help="только посчитать дифф, ничего не записывать в БД")
+    recalculate.add_argument("--json", action="store_true", help="вывести дифф JSON")
+    recalculate.add_argument("--track", action="append",
+                             help="трек; по умолчанию активные из operating-policy")
+    recalculate.add_argument("--source", action="append",
+                             help="ограничить источники (по умолчанию все)")
 
     sub.add_parser("login", help="открыть изолированный браузер для ручного входа")
     session = sub.add_parser("session", help="проверить сохранённую сессию")
@@ -2090,10 +2102,159 @@ def _dispatch_status_counts(summary: dict[str, Any]) -> dict[str, int]:
     return result
 
 
+def _active_tracks(config: AppConfig) -> list[str]:
+    """Active tracks from operating-policy, falling back to all enabled tracks."""
+    from .tracks import load_tracks
+
+    policy = config.load_policy()
+    active = policy.get("active_tracks") if isinstance(policy, dict) else None
+    enabled = [key for key, item in load_tracks(config.root).items()
+               if item.get("enabled") is not False]
+    if isinstance(active, list) and active:
+        wanted = [str(value) for value in active if str(value) in enabled]
+        if wanted:
+            return wanted
+    return enabled
+
+
+def _stuck_approved_counts(store: Store) -> dict[str, int]:
+    """Read-only doctor-style stuck counters for the post-recalculate check."""
+    with store.connect() as conn:
+        approved_non_apply = conn.execute(
+            "SELECT COUNT(*) FROM vacancy_track_scores "
+            "WHERE review_state='APPROVED' AND decision IN ('REJECT','BLOCKED','REVIEW')"
+        ).fetchone()[0]
+        ready_reject = conn.execute(
+            """
+            SELECT COUNT(*) FROM vacancy_track_scores AS scores
+            JOIN vacancies AS vacancies
+              ON vacancies.account=scores.account AND vacancies.source=scores.source
+             AND vacancies.vacancy_id=scores.vacancy_id
+            WHERE scores.review_state='APPROVED' AND scores.decision='REJECT'
+              AND vacancies.application_state='READY_TO_APPLY'
+              AND NOT EXISTS (
+                SELECT 1 FROM attempts
+                WHERE attempts.account=scores.account
+                  AND attempts.vacancy_id=scores.vacancy_id)
+            """
+        ).fetchone()[0]
+        needs_manual = conn.execute(
+            """
+            SELECT COUNT(*) FROM vacancy_track_scores AS scores
+            JOIN vacancies AS vacancies
+              ON vacancies.account=scores.account AND vacancies.source=scores.source
+             AND vacancies.vacancy_id=scores.vacancy_id
+            WHERE scores.review_state='APPROVED' AND scores.review_reason=?
+              AND COALESCE(json_extract(vacancies.payload_json, '$.auto_apply_eligible'), 0) != 1
+              AND UPPER(scores.decision) != 'APPLY'
+            """,
+            (AUTO_APPROVAL_REASON,),
+        ).fetchone()[0]
+    return {
+        "approved_with_non_apply_decision": int(approved_non_apply or 0),
+        "approved_ready_reject_without_attempts": int(ready_reject or 0),
+        "needs_manual_reapproval": int(needs_manual or 0),
+    }
+
+
+def _run_recalculate(config: AppConfig, args: argparse.Namespace) -> int:
+    from .multisource import recalculate_track, resolve_source_account
+    from .providers import default_registry
+
+    dry_run = bool(args.dry_run)
+    tracks = args.track or _active_tracks(config)
+    if not tracks:
+        raise ValueError("no active tracks; pass --track")
+    sources_filter = args.source or None
+    result: dict[str, Any] = {"dry_run": dry_run, "tracks": {}, "sources": sources_filter}
+    total_updates = 0
+    all_rows = 0
+    combined_metrics = {
+        "stuck_approved_ready_reject": {"total": 0, "unblocked": 0, "moved_to_review": 0},
+        "stale_salary_possible_below": {"total": 0, "opened": 0},
+        "needs_manual_reapproval": {"total": 0, "resolved": 0},
+    }
+    examples_apply: list[dict[str, Any]] = []
+    examples_review: list[dict[str, Any]] = []
+    registry = default_registry()
+    for track in tracks:
+        selected_config, _track_info = _track_config(
+            config, track, profile_override=bool(args.profile),
+            search_override=bool(args.search),
+        )
+        search = effective_search(selected_config.load_search())
+        profile = _profile(selected_config, search)
+        policy = selected_config.load_policy()
+        store = Store(selected_config.db_path)
+        selected_sources = sources_filter or registry.sources()
+        accounts = {
+            source: resolve_source_account(selected_config, profile, source)
+            for source in selected_sources
+        }
+        track_result = recalculate_track(
+            store, track, search=search, profile=profile, policy=policy,
+            sources=selected_sources, accounts=accounts, apply_changes=not dry_run,
+        )
+        for group, values in combined_metrics.items():
+            for key in values:
+                values[key] += track_result["metrics"][group][key]
+        all_rows += track_result["rows"]
+        total_updates += (track_result["written"] if not dry_run
+                          else len(track_result["updates"]))
+        examples_apply.extend(track_result["examples_reject_to_apply"])
+        examples_review.extend(track_result["examples_reject_to_review"])
+        result["tracks"][track] = {
+            "rows": track_result["rows"],
+            "written": track_result["written"],
+            "transitions": track_result["transitions"],
+            "metrics": track_result["metrics"],
+        }
+    post = _stuck_approved_counts(Store(config.db_path)) if not dry_run else None
+    result.update({
+        "rows": all_rows,
+        "planned_updates": total_updates,
+        "metrics": combined_metrics,
+        "examples_reject_to_apply": examples_apply[:10],
+        "examples_reject_to_review": examples_review[:10],
+        "stuck_after": post,
+    })
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    else:
+        mode = "DRY-RUN (read-only)" if dry_run else "APPLIED"
+        print(f"recalculate: {mode}; tracks={','.join(tracks)}; rows={all_rows}; "
+              f"updates={total_updates}")
+        for track, info in result["tracks"].items():
+            print(f"  [{track}] rows={info['rows']} written={info['written']}")
+            for transition, count in list(info["transitions"].items())[:12]:
+                print(f"     {transition}: {count}")
+        metrics = combined_metrics
+        stuck = metrics["stuck_approved_ready_reject"]
+        print(f"  застрявших APPROVED+READY+REJECT: {stuck['total']} → "
+              f"разблокировано {stuck['unblocked']}, в review {stuck['moved_to_review']}")
+        salary = metrics["stale_salary_possible_below"]
+        print(f"  устаревших salary:possible_below_threshold (≥80k): "
+              f"{salary['total']} → открыто {salary['opened']}")
+        needs = metrics["needs_manual_reapproval"]
+        print(f"  needs_manual_reapproval: {needs['total']} → разобрано {needs['resolved']}")
+        if post:
+            print(f"  doctor после: {post}")
+        for heading, examples in (
+            ("REJECT -> APPLY", result["examples_reject_to_apply"]),
+            ("REJECT -> REVIEW", result["examples_reject_to_review"]),
+        ):
+            if not examples:
+                continue
+            print(f"  примеры {heading}:")
+            for item in examples:
+                print(f"    {item['source']}:{item['id']} {item['title']} "
+                      f"({item['old_decision']}→{item['new_decision']}) — {item['reason']}")
+    return 0
+
+
 def _run_apply_package(config: AppConfig, args: argparse.Namespace) -> int:
     from .multisource import resolve_source_account
     from .providers import default_registry
-
     if not args.track:
         raise ValueError("apply --track is required without --input")
     if bool(args.run) == bool(args.dry_run):
@@ -2481,6 +2642,17 @@ def main(argv: list[str] | None = None) -> int:
             save_path=save_path,
             online=bool(args.online),
         )
+
+    if args.command == "recalculate":
+        try:
+            return _run_recalculate(config, args)
+        except (ConfigError, ValueError, OSError) as exc:
+            print(f"recalculate: error ({str(exc)[:240]})", file=sys.stderr)
+            return 2
+        except Exception as exc:  # noqa: BLE001 - CLI reports the exact failure type
+            print(f"recalculate: error ({type(exc).__name__}: {str(exc)[:240]})",
+                  file=sys.stderr)
+            return 3
 
     if args.command == "admin":
         # Сохраняем CLI/headless-путь независимым от необязательной веб-панели.

@@ -222,12 +222,23 @@ AUTO_APPROVAL_REASON = "FIT by private search criteria; full description and con
 
 
 def needs_manual_reapproval(item: dict[str, Any]) -> bool:
-    """Invalidate stale automatic approvals when current title policy is stricter."""
+    """Invalidate stale automatic approvals when current title policy is stricter.
+
+    Only a *pending* automatic approval can be stale.  A confirmed/already
+    attempted vacancy is a terminal outcome, and a row that already reached
+    ``APPLY``/``APPLIED`` is not stuck.  Treating those as "needs reapproval"
+    used to hide already-sent rows from the queue forever.
+    """
+    state = str(
+        item.get("global_application_state") or item.get("application_state") or ""
+    ).upper()
+    if state in {"APPLIED_CONFIRMED", "ALREADY_APPLIED", "UNKNOWN"}:
+        return False
     return (
         item.get("review_state") == "APPROVED"
         and item.get("review_reason") == AUTO_APPROVAL_REASON
         and item.get("auto_apply_eligible") is not True
-        and str(item.get("decision") or "").upper() != "APPLY"
+        and str(item.get("decision") or "").upper() not in {"APPLY", "APPLIED"}
     )
 
 def _vacancy_group_key(company: str, title: str) -> str:
@@ -2472,6 +2483,84 @@ class Store:
         params.append(max(1, min(1000, int(limit))))
         with self.connect() as conn:
             return [dict(row) for row in conn.execute(query, params).fetchall()]
+
+    def recalculation_rows(self, track: str, *, sources: Iterable[str] | None = None,
+                           accounts: dict[str, str] | None = None,
+                           ) -> list[dict[str, Any]]:
+        """Load every track row with the payload needed to rescore it.
+
+        Read-only.  ``accounts`` maps source -> account so each source keeps its
+        own identity (HH/Habr/Getmatch use different accounts).
+        """
+        query = """SELECT v.account,v.source,v.vacancy_id,v.title,v.company,v.url,
+                          v.payload_json,v.review_state AS vacancy_review_state,
+                          v.application_state,v.application_note,
+                          s.track,s.score,s.score_decision,s.filter_status,
+                          s.reasons_json,s.problems_json,s.filter_reasons_json,
+                          s.review_state,s.review_reason,s.review_notes,
+                          s.decision,s.decision_reason,s.resume,s.next_action_at,
+                          s.last_seen_at,
+                          l.group_key,l.channel_key,l.channel_type
+                   FROM vacancies v
+                   JOIN vacancy_track_scores s
+                     ON s.account=v.account AND s.source=v.source AND s.vacancy_id=v.vacancy_id
+                   LEFT JOIN vacancy_links l
+                     ON l.account=v.account AND l.source=v.source AND l.vacancy_id=v.vacancy_id
+                   WHERE s.track=?"""
+        params: list[Any] = [track]
+        if sources:
+            marks = ",".join("?" for _ in sources)
+            query += f" AND v.source IN ({marks})"
+            params.extend(sources)
+        if accounts:
+            clauses = []
+            for source, account in accounts.items():
+                clauses.append("(v.source=? AND v.account=?)")
+                params.extend([source, account])
+            if clauses:
+                query += " AND (" + " OR ".join(clauses) + ")"
+        with self.connect() as conn:
+            return [dict(row) for row in conn.execute(query, params).fetchall()]
+
+    def apply_recalculation(self, updates: list[dict[str, Any]]) -> int:
+        """Apply pre-computed score/decision changes in one transaction.
+
+        Each update carries the fresh score fields plus the resolved
+        ``review_state``/``decision``.  ``vacancies.review_state`` is left
+        untouched (it is not the authoritative track axis).  Returns the number
+        of track rows written.
+        """
+        if not updates:
+            return 0
+        timestamp = now()
+        written = 0
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for update in updates:
+                cursor = conn.execute(
+                    """UPDATE vacancy_track_scores SET
+                         score=?,score_decision=?,filter_status=?,reasons_json=?,
+                         problems_json=?,filter_reasons_json=?,review_state=?,review_reason=?,
+                         decision=?,decision_reason=?,decision_at=?,decision_signature=''
+                       WHERE account=? AND source=? AND vacancy_id=? AND track=?""",
+                    (
+                        int(update.get("score") or 0),
+                        str(update.get("score_decision") or "unknown"),
+                        str(update.get("filter_status") or "unknown"),
+                        json.dumps(update.get("reasons") or [], ensure_ascii=False),
+                        json.dumps(update.get("problems") or [], ensure_ascii=False),
+                        json.dumps(update.get("filter_reasons") or [], ensure_ascii=False),
+                        str(update.get("review_state") or "UNREVIEWED"),
+                        str(update.get("review_reason") or ""),
+                        str(update.get("decision") or ""),
+                        str(update.get("decision_reason") or "")[:500],
+                        timestamp,
+                        update["account"], update["source"],
+                        str(update["vacancy_id"]), update["track"],
+                    ),
+                )
+                written += int(cursor.rowcount)
+        return written
 
     def set_review_state(self, account: str, source: str, vacancy_id: str, state: str,
                          *, reason: str, notes: str | None = None, track: str | None = None,

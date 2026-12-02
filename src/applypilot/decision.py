@@ -29,6 +29,23 @@ from .storage import AUTO_APPROVAL_REASON, Store
 DECISION_ACTIONS = {"APPLY", "REVIEW", "REJECT", "APPLIED", "BLOCKED"}
 TERMINAL_APPLICATION_STATES = {"APPLIED_CONFIRMED", "ALREADY_APPLIED", "UNKNOWN"}
 WORKFLOW_STATES = {"NEEDS_FORM", "NEEDS_LETTER", "NEEDS_MANUAL"}
+# Reasons that may legitimately stand on an ``APPROVED`` row.  Everything else
+# is a relevance demotion that a rescan/sweep must never apply to a row a human
+# already approved: the operator inspected the card and the vacancy is still
+# sendable.  Terminal facts (an existing application, an archived/closed
+# listing, an explicit owner veto, or a workflow stop) are the only exceptions.
+APPROVED_STANDING_REASONS = frozenset({
+    "already_attempted",
+    "unknown_quarantine",
+    "channel_already_used",
+    "external_ats",
+    "owner_skip",
+    "workflow_needs_form",
+    "workflow_needs_letter",
+    "workflow_needs_manual",
+    "duplicate_job_group",
+})
+PRESERVED_APPROVAL_REASON = "owner_approved_preserved"
 
 DEFAULT_DECISION_POLICY: dict[str, Any] = {
     "auto_approve": True,
@@ -874,6 +891,122 @@ def decide_row(
                     auto_approve=True, resolved=tuple(resolved))
 
 
+def enforce_approved_invariant(
+    decision: Decision,
+    row: Mapping[str, Any],
+    *,
+    search: Mapping[str, Any] | None = None,
+) -> Decision:
+    """Never let a rescan/sweep bury an already-approved vacancy.
+
+    A rescan re-derives *relevance* from the current criteria.  That must never
+    turn an ``APPROVED`` row into a softer ``REVIEW`` or a ``REJECT``: a human
+    (or the engine, at approval time) already vetted the card, and burying it
+    is exactly the bug where approved vacancies got stuck invisible.
+
+    The only decisions this function may *write* over an approval are the
+    terminal ones the owner allows --- ``APPLIED`` once the channel confirms a
+    response, ``BLOCKED`` when the channel was already used / is quarantined /
+    the listing is archived or in a workflow stop, or ``SKIP`` by owner veto.
+    Everything else is either kept as ``APPLY`` (clean fit) or, for a stale
+    automatic approval whose fresh relevance verdict is negative, left at the
+    row's existing decision so it is neither silently sent nor newly rejected.
+    ``recalculate`` is the explicit re-vetting step that resolves those.
+    """
+    if str(row.get("review_state") or "").upper() != "APPROVED":
+        return decision
+    app_state = str(
+        row.get("global_application_state") or row.get("application_state") or ""
+    ).upper()
+    if app_state in {"APPLIED_CONFIRMED", "ALREADY_APPLIED"}:
+        return Decision("APPLIED", "already_attempted", "channel already used")
+    if app_state == "UNKNOWN":
+        return Decision("BLOCKED", "unknown_quarantine",
+                        "ambiguous submit is quarantined")
+    reason = str(decision.reason_code or "")
+    if decision.action in {"APPLIED", "APPLY"}:
+        return decision
+    if reason in APPROVED_STANDING_REASONS or decision.action == "BLOCKED":
+        # Archived/closed listings, workflow stops and channel guards stand.
+        return decision
+    # A genuine owner approval outranks a later relevance demotion.
+    if is_owner_approval(row, search):
+        return Decision("APPLY", "owner_approved",
+                        "operator approval preserved across rescan",
+                        auto_approve=False)
+    # A stale automatic approval: keep the row's existing decision.  Promoting
+    # a still-off-target role would auto-send junk; overwriting with the new
+    # REJECT/REVIEW is the demotion we forbid.  `recalculate` re-vets it.
+    existing = str(row.get("decision") or "").upper()
+    if existing in {"APPLY", "APPLIED"}:
+        return Decision("APPLY", PRESERVED_APPROVAL_REASON,
+                        "approved row kept sendable across rescan",
+                        auto_approve=False)
+    if existing in {"REVIEW", "REJECT", "BLOCKED"}:
+        return Decision(existing, "approved_awaiting_recalculate",
+                        "approved row unchanged; run recalculate to re-vet",
+                        auto_approve=False)
+    return Decision("REVIEW", PRESERVED_APPROVAL_REASON,
+                    "approved row without a decision; re-check preflight",
+                    auto_approve=False)
+
+
+def recalculate_decision(
+    row: Mapping[str, Any],
+    fresh: Mapping[str, Any],
+    *,
+    search: Mapping[str, Any] | None = None,
+    profile: Mapping[str, Any] | None = None,
+    policy: Mapping[str, Any] | None = None,
+) -> Decision:
+    """Re-vet one row from freshly recomputed evidence and an old verdict.
+
+    ``fresh`` is the row rebuilt by the scanner pipeline (``remote_info``,
+    ``score_vacancy``, ``evaluate_search_filter``, ``_review_problems``) with
+    the current code.  The decision honours the ``APPROVED`` invariant:
+
+    * a confirmed/already-attempted channel always wins (``APPLIED``);
+    * a genuine owner approval is never demoted --- except by a terminal
+      channel/workflow/archive block (``BLOCKED``) --- so an operator's vetted
+      approval survives a stricter rescan and stays sendable;
+    * a *stale automatic* approval is explicitly re-vetted here: this is the
+      step that clears a ``needs_manual_reapproval`` row instead of leaving it
+      invisible forever.  A still-fitting card stays ``APPLY``; a card the
+      current criteria reject returns to honest ``REVIEW``/``REJECT``.
+    """
+    candidate = {
+        **dict(fresh),
+        "review_state": row.get("review_state"),
+        "review_reason": row.get("review_reason"),
+        "application_state": row.get("application_state"),
+        "global_application_state": row.get("global_application_state"),
+        "decision": "",
+        "decision_reason": "",
+    }
+    verdict = decide_row(candidate, search=search, profile=profile, policy=policy)
+    if str(row.get("review_state") or "").upper() != "APPROVED":
+        return verdict
+    app_state = str(
+        row.get("global_application_state") or row.get("application_state") or ""
+    ).upper()
+    if app_state in {"APPLIED_CONFIRMED", "ALREADY_APPLIED"}:
+        return Decision("APPLIED", "already_attempted", "channel already used")
+    if app_state == "UNKNOWN":
+        return Decision("BLOCKED", "unknown_quarantine",
+                        "ambiguous submit is quarantined")
+    # A genuine operator approval outranks a relevance demotion and even a
+    # personal-fact contradiction the operator already accepted by hand.  Only
+    # a terminal channel/workflow/archive block may stand against it.
+    if is_owner_approval(row, search):
+        if verdict.action == "BLOCKED":
+            return verdict
+        return Decision("APPLY", "owner_approved",
+                        "operator approval preserved across recalculate",
+                        auto_approve=False)
+    # Stale automatic approval: re-vet against the current criteria.
+    return verdict
+
+
 def sweep_track_decisions(
     store: Store,
     account: str,
@@ -906,7 +1039,10 @@ def sweep_track_decisions(
         vacancy_id = str(row.get("id") or "")
         if not vacancy_id:
             continue
-        decision = decide_row(row, search=search, profile=profile, policy=policy)
+        decision = enforce_approved_invariant(
+            decide_row(row, search=search, profile=profile, policy=policy),
+            row, search=search,
+        )
         decisions.append((row, vacancy_id, decision))
 
     # Collapse repeated employer+title postings only among rows that would

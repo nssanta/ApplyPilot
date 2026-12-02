@@ -1493,3 +1493,207 @@ def refresh_queue(config: AppConfig, track: str, profile: dict[str, Any],
     return {"rescored": len(items), "needs_description": outstanding,
             "description_deferred": len(pending_ids & deferred_ids),
             "detail_attempts": len(selected), "errors": errors}
+
+
+def _recalc_row_to_item(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Rebuild the scanner-shaped item from a stored track row + payload."""
+    try:
+        item = json.loads(row.get("payload_json") or "{}")
+    except (TypeError, ValueError):
+        item = {}
+    if not isinstance(item, dict):
+        item = {}
+    for key, value in (
+        ("reasons", "reasons_json"), ("problems", "problems_json"),
+        ("filter_reasons", "filter_reasons_json"),
+    ):
+        try:
+            item[key] = json.loads(row.get(value) or "[]")
+        except (TypeError, ValueError):
+            item[key] = []
+    item.update({
+        "id": row.get("vacancy_id"), "source": row.get("source"),
+        "name": row.get("title"), "company": row.get("company"), "url": row.get("url"),
+        "score": row.get("score"), "score_decision": row.get("score_decision"),
+        "filter_status": row.get("filter_status"), "resume": row.get("resume"),
+        "review_state": row.get("review_state"), "review_reason": row.get("review_reason"),
+        "review_notes": row.get("review_notes"),
+        "application_state": row.get("application_state"),
+        "global_application_state": row.get("application_state"),
+        "application_note": row.get("application_note"),
+        "decision": row.get("decision"), "decision_reason": row.get("decision_reason"),
+        "job_group_key": row.get("group_key") or item.get("job_group_key", ""),
+        "channel_key": row.get("channel_key") or item.get("application_channel", ""),
+        "channel_type": row.get("channel_type") or item.get("application_channel_type", ""),
+    })
+    return item
+
+
+def recalculate_track(
+    store: Store,
+    track: str,
+    *,
+    search: Mapping[str, Any],
+    profile: Mapping[str, Any],
+    policy: Mapping[str, Any] | None = None,
+    sources: Iterable[str] | None = None,
+    accounts: Mapping[str, str] | None = None,
+    apply_changes: bool = True,
+) -> dict[str, Any]:
+    """Recompute every stored track row with the current scanner/decision code.
+
+    ``apply_changes=False`` is a strict read-only dry run: it never opens a
+    write transaction and never touches the database.  The return value is a
+    detailed diff (transition matrix, unblocked counts, sample transitions)
+    plus the list of concrete updates an applying run would persist.
+    """
+    from collections import Counter
+
+    from .decision import recalculate_decision
+
+    kwargs: dict[str, Any] = {}
+    if sources is not None:
+        kwargs["sources"] = list(sources)
+    if accounts is not None:
+        kwargs["accounts"] = dict(accounts)
+    rows = store.recalculation_rows(track, **kwargs)
+    days = int(search.get("days", 30) or 30)
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+
+    transitions: Counter[tuple[str, str]] = Counter()
+    examples_apply: list[dict[str, Any]] = []
+    examples_review: list[dict[str, Any]] = []
+    updates: list[dict[str, Any]] = []
+    metrics: dict[str, dict[str, int]] = {
+        "stuck_approved_ready_reject": {"total": 0, "unblocked": 0, "moved_to_review": 0},
+        "stale_salary_possible_below": {"total": 0, "opened": 0},
+        "needs_manual_reapproval": {"total": 0, "resolved": 0},
+    }
+
+    def _salary_top(payload_raw: Any) -> int:
+        try:
+            payload = json.loads(payload_raw or "{}")
+        except (TypeError, ValueError):
+            return 0
+        salary = payload.get("salary") if isinstance(payload, dict) else None
+        if not isinstance(salary, dict):
+            return 0
+        values = []
+        for key in ("from", "to"):
+            try:
+                if salary.get(key) is not None:
+                    values.append(int(salary[key]))
+            except (TypeError, ValueError):
+                continue
+        return max(values or [0])
+
+    def _sample(bucket: list[dict[str, Any]], row: Mapping[str, Any],
+                decision: str, reason: str) -> None:
+        if len(bucket) >= 10:
+            return
+        bucket.append({
+            "track": track, "source": row.get("source"),
+            "id": str(row.get("vacancy_id") or ""),
+            "title": str(row.get("title") or "")[:120],
+            "old_decision": str(row.get("decision") or "") or "(empty)",
+            "new_decision": decision,
+            "reason": reason[:160],
+            "score": int(row.get("score") or 0),
+        })
+
+    for row in rows:
+        item = _recalc_row_to_item(row)
+        source = str(row.get("source") or "")
+        fresh = _prepare_scored_items(
+            [item], source=source, profile=dict(profile), search=dict(search),
+            cutoff=cutoff, track_resume=str(profile.get("resume") or ""), track=track,
+        )[0]
+        decision = recalculate_decision(
+            row, fresh, search=search, profile=profile, policy=policy,
+        )
+        old_decision = str(row.get("decision") or "").upper()
+        old_review = str(row.get("review_state") or "UNREVIEWED").upper()
+        new_decision = decision.action
+        new_review = old_review
+        if old_review == "APPROVED":
+            # Keep an approval only when the fresh verdict is still sendable or
+            # the block is a terminal channel/workflow fact.  A negative
+            # relevance verdict demotes a stale approval to UNREVIEWED so the
+            # row returns to review instead of staying stuck.
+            if (new_decision in {"APPLIED", "APPLY", "BLOCKED"}
+                    or decision.reason_code == "approved_awaiting_recalculate"):
+                new_review = "APPROVED"
+            else:
+                new_review = "UNREVIEWED"
+        transitions[(old_decision or "(empty)", new_decision)] += 1
+        if old_decision == "REJECT" and new_decision == "APPLY":
+            _sample(examples_apply, row, new_decision, decision.reason)
+        elif old_decision == "REJECT" and new_decision == "REVIEW":
+            _sample(examples_review, row, new_decision, decision.reason)
+
+        app_state = str(row.get("application_state") or "").upper()
+        if (old_review == "APPROVED" and app_state == "READY_TO_APPLY"
+                and old_decision == "REJECT"):
+            metrics["stuck_approved_ready_reject"]["total"] += 1
+            if new_decision in {"APPLY", "APPLIED"}:
+                metrics["stuck_approved_ready_reject"]["unblocked"] += 1
+            else:
+                metrics["stuck_approved_ready_reject"]["moved_to_review"] += 1
+        try:
+            old_reasons = json.loads(row.get("filter_reasons_json") or "[]")
+        except (TypeError, ValueError):
+            old_reasons = []
+        if ("salary:possible_below_threshold" in old_reasons
+                and _salary_top(row.get("payload_json")) >= 80000):
+            metrics["stale_salary_possible_below"]["total"] += 1
+            if "salary:possible_below_threshold" not in fresh.get("filter_reasons", []):
+                metrics["stale_salary_possible_below"]["opened"] += 1
+        if (old_review == "APPROVED"
+                and str(row.get("review_reason") or "") == AUTO_APPROVAL_REASON
+                and old_decision != "APPLY"):
+            # Match doctor's definition: the payload's auto_apply_eligible is
+            # not exactly 1 (i.e. it is missing/false/null).
+            payload_eligible = item.get("auto_apply_eligible")
+            eligible_flag = 1 if payload_eligible is True or payload_eligible == 1 else 0
+            if eligible_flag != 1:
+                metrics["needs_manual_reapproval"]["total"] += 1
+                if new_decision == "APPLY" or new_review != "APPROVED":
+                    metrics["needs_manual_reapproval"]["resolved"] += 1
+
+        updates.append({
+            "account": row.get("account"), "source": source,
+            "vacancy_id": str(row.get("vacancy_id") or ""), "track": track,
+            "score": int(fresh.get("score") or 0),
+            "score_decision": str(fresh.get("score_decision") or "unknown"),
+            "filter_status": str(fresh.get("filter_status") or "unknown"),
+            "reasons": list(fresh.get("reasons") or []),
+            "problems": list(fresh.get("problems") or []),
+            "filter_reasons": list(fresh.get("filter_reasons") or []),
+            "review_state": new_review,
+            # A demoted stale approval no longer carries its old auto-approval
+            # reason; the fresh decision's reason becomes the useful audit trail.
+            "review_reason": (
+                str(row.get("review_reason") or "")
+                if new_review == "APPROVED"
+                else decision.reason_code + (
+                    f": {decision.reason}" if decision.reason else "")
+            ),
+            "decision": new_decision,
+            "decision_reason": decision.reason_code + (
+                f": {decision.reason}" if decision.reason else ""),
+            "old_decision": old_decision,
+            "old_review_state": old_review,
+        })
+
+    written = store.apply_recalculation(updates) if apply_changes else 0
+    return {
+        "track": track,
+        "rows": len(rows),
+        "written": written,
+        "dry_run": not apply_changes,
+        "transitions": {f"{old} -> {new}": n for (old, new), n in transitions.most_common()},
+        "examples_reject_to_apply": examples_apply,
+        "examples_reject_to_review": examples_review,
+        "metrics": metrics,
+        "updates": updates,
+    }
