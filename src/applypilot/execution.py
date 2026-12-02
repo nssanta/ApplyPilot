@@ -186,7 +186,7 @@ def _run_locked(config, args, main, store, registry, roster) -> int:
         pass_request_value if pass_request_value is not None else 40
     )))
     pass_details_value = getattr(args, "pass_details_limit", None)
-    pass_details_limit = max(0, min(1000, int(
+    pass_details_limit = max(0, min(5000, int(
         pass_details_value if pass_details_value is not None else 20
     )))
     pass_seconds = max(0.0, min(1800.0, float(getattr(args, "pass_seconds", 0) or 240)))

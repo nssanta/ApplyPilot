@@ -175,8 +175,8 @@ def run_campaign(config: AppConfig, track: str, profile: dict[str, Any], search:
         raise ValueError("pages must be between 1 and 100")
     if request_budget is not None and not 1 <= request_budget <= 10000:
         raise ValueError("request_budget must be between 1 and 10000")
-    if details_limit is not None and not 0 <= details_limit <= 1000:
-        raise ValueError("details_limit must be between 0 and 1000")
+    if details_limit is not None and not 0 <= details_limit <= 5000:
+        raise ValueError("details_limit must be between 0 and 5000")
     if sort_mode not in {"newest", "relevance", "balanced"}:
         raise ValueError("sort_mode must be newest, relevance or balanced")
 
@@ -212,8 +212,8 @@ def run_campaign(config: AppConfig, track: str, profile: dict[str, Any], search:
     effective_details = details_limit if details_limit is not None else int(search.get("details_limit", 100))
     if not 1 <= effective_budget <= 10000:
         raise ValueError("configured request_budget must be between 1 and 10000")
-    if not 0 <= effective_details <= 1000:
-        raise ValueError("configured details_limit must be between 0 and 1000")
+    if not 0 <= effective_details <= 5000:
+        raise ValueError("configured details_limit must be between 0 and 5000")
     for group in groups:
         group_pages = pages if pages is not None else int(group.get("max_pages", 1))
         if not 1 <= group_pages <= 100:

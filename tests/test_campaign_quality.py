@@ -102,6 +102,33 @@ def test_daily_pass_rescores_only_new_ids_and_keeps_old_queue(tmp_path):
     assert rows["old"]["review_state"] == "UNREVIEWED"
 
 
+def test_transient_description_states_are_retried_not_dropped(tmp_path):
+    cfg = AppConfig.discover(tmp_path)
+    store = Store(cfg.db_path)
+    search = effective_search({}, "ai-llm")
+    profile = {"resume": "Example", "resumes": {"default": "Example"}}
+    base = vacancy("AI Engineer")
+    raw = [
+        {**base, "id": "blocked", "description": "", "description_status": "blocked"},
+        {**base, "id": "forbidden", "description": "", "description_status": "http_403"},
+        {**base, "id": "rate", "description": "", "description_status": "http_429"},
+        {**base, "id": "ok", "description_status": "ok"},
+    ]
+    items = multisource._prepare_scored_items(
+        raw, source="hh.ru", profile=profile, search=search,
+        cutoff=datetime.now(UTC) - timedelta(days=30), track_resume="Example",
+    )
+    store.start_campaign("scan", "default", "default", {})
+    store.save_campaign_items("scan", "default", "default", items,
+                              status="ok", snapshot_path="x")
+    # A throttled pass marks cards `blocked`/`http_*`; a later refresh must
+    # still pick them up instead of leaving them permanently unread.
+    result = multisource.refresh_queue(
+        cfg, "default", profile, search, "hh.ru", details_limit=10,
+    )
+    assert result["detail_attempts"] == 3
+
+
 def test_cli_salary_remote_and_region_overrides_reach_scanner_and_rescore(tmp_path, monkeypatch):
     cfg = AppConfig.discover(tmp_path)
     cfg.profile_path.parent.mkdir(parents=True)

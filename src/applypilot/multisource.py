@@ -73,6 +73,15 @@ TRANSIENT_ERROR_MARKERS = (
     "http 500", "http 502", "http 503", "http 504", "http 429",
     "rate limited", "request budget reached",
 )
+# Description states a later pass may still fill. ``provisional`` is the HH
+# search snippet; the ``http_*``/``blocked``/``captcha``/``invalid_redirect``
+# values are transient rate-limit/network outcomes, not a final "no
+# description". Leaving the transient ones out of the retry set silently drops
+# those cards forever after one throttled pass.
+DESCRIPTION_RETRY_STATUSES = frozenset({
+    "missing", "provisional", "network_error", "parse_error",
+    "blocked", "http_403", "http_429", "captcha", "invalid_redirect",
+})
 BLOCK_ERROR_MARKERS = (
     "captcha", "капч", "auth", "login", "unauthorized", "session lost",
     "session unavailable", "access limited", "blocked", "forbidden",
@@ -539,8 +548,8 @@ def scan_source(config: AppConfig, track: str, profile: dict[str, Any], search: 
         raise ValueError("pages must be between 1 and 100")
     if not 1 <= effective_budget <= 10000:
         raise ValueError("request_budget must be between 1 and 10000")
-    if not 0 <= effective_details <= 1000:
-        raise ValueError("details_limit must be between 0 and 1000")
+    if not 0 <= effective_details <= 5000:
+        raise ValueError("details_limit must be between 0 and 5000")
     started = datetime.now(UTC)
     cutoff = started - timedelta(days=int(group.get("days", 7) or 7))
     campaign_id = uuid.uuid4().hex
@@ -1428,7 +1437,7 @@ def refresh_queue(config: AppConfig, track: str, profile: dict[str, Any],
     rows = [row for row in rows if row.get("global_application_state") not in terminal
             and row.get("review_state") not in {"SKIP", "DEFERRED", "MAYBE"}]
     pending = [row for row in rows if not row.get("description")
-               or row.get("description_status") in {"missing", "provisional", "network_error", "parse_error"}]
+               or row.get("description_status") in DESCRIPTION_RETRY_STATUSES]
     ranking_profile = {**profile, "search": search, "rescore": True}
     prioritized = prioritize_for_enrichment(pending, ranking_profile, len(pending))
     pending_ids = {row.id for row in prioritized}

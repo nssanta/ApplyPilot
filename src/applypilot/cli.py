@@ -149,7 +149,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help="продолжить сохранённые курсоры страниц")
     scan_cmd.add_argument("--rescore-only", action="store_true",
                           help="пересчитать решения существующего scan ID без сети")
-    scan_cmd.add_argument("--max-passes", type=int, default=1)
+    # A plain scan always runs exactly one bounded pass; this upper bound only
+    # takes effect with --until-complete/--resume, so a drain scans the whole
+    # page window instead of silently stopping after the first pass.
+    scan_cmd.add_argument("--max-passes", type=int, default=30)
     scan_cmd.add_argument("--limit", type=int, default=100)
     scan_cmd.add_argument("--json", action="store_true")
     scan_cmd.add_argument("--query", action="append",
@@ -1612,7 +1615,7 @@ def _rescore_scan(
     existing: dict[str, Any], scan_id: str,
 ) -> int:
     from .decision import sweep_track_decisions
-    from .multisource import refresh_queue, resolve_source_account
+    from .multisource import DESCRIPTION_RETRY_STATUSES, refresh_queue, resolve_source_account
 
     previous_progress = existing.get("progress") or {}
     previous_coverage = previous_progress.get("coverage") or {}
@@ -1635,8 +1638,7 @@ def _rescore_scan(
         missing = [
             item for item in rows if str(item.get("id") or "") in set(wanted)
             and (not item.get("description")
-                 or item.get("description_status") in {"missing", "provisional",
-                                                       "network_error", "parse_error"})
+                 or item.get("description_status") in DESCRIPTION_RETRY_STATUSES)
         ]
         refreshed = refresh_queue(
             selected_config, args.track, profile, search, source,
@@ -1692,7 +1694,12 @@ def _rescore_scan(
 
 def _run_unified_scan(config: AppConfig, args: argparse.Namespace) -> int:
     from .decision import sweep_track_decisions
-    from .multisource import refresh_queue, resolve_source_account, scan_sources
+    from .multisource import (
+        DESCRIPTION_RETRY_STATUSES,
+        refresh_queue,
+        resolve_source_account,
+        scan_sources,
+    )
     from .providers import default_registry
 
     registry = default_registry()
@@ -1779,8 +1786,7 @@ def _run_unified_scan(config: AppConfig, args: argparse.Namespace) -> int:
             item for item in rows
             if str(item.get("id") or "") in wanted
             and (not item.get("description")
-                 or item.get("description_status") in {"missing", "provisional", "network_error",
-                                                       "parse_error"})
+                 or item.get("description_status") in DESCRIPTION_RETRY_STATUSES)
         ]
         enrichment = {}
         if wanted:
