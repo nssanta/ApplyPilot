@@ -115,8 +115,12 @@ def build_parser() -> argparse.ArgumentParser:
     _common(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    doctor = sub.add_parser("doctor", help="проверить локальную установку")
-    doctor.add_argument("--online", action="store_true", help="выполнить небольшой публичный сетевой тест")
+    doctor = sub.add_parser("doctor", help="проверить локальную установку и качество базы")
+    doctor.add_argument("--online", action="store_true",
+                        help="выполнить небольшой публичный сетевой тест")
+    doctor.add_argument("--json", action="store_true", help="вывести отчёт JSON")
+    doctor.add_argument("--db", help="путь к SQLite (чтение только)")
+    doctor.add_argument("--save", help="сохранить JSON-отчёт в файл")
 
     sub.add_parser("login", help="открыть изолированный браузер для ручного входа")
     session = sub.add_parser("session", help="проверить сохранённую сессию")
@@ -2456,18 +2460,22 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.command == "doctor":
-        print(f"root: {config.root}")
-        print(f"data: {config.data_dir}")
-        print(f"profile: {'present' if config.profile_path.exists() else 'missing'}")
-        print("playwright: lazy (install optional browser extra)")
-        if args.online:
-            try:
-                import requests
-                response = requests.get("https://hh.ru", timeout=10, headers={"User-Agent": "ApplyPilot/0.1"})
-                print(f"network: HTTP {response.status_code}")
-            except requests.RequestException as exc:
-                print(f"network: error ({exc})")
-        return 0
+        from .doctor import run_doctor
+
+        info_stream = sys.stderr if args.json else sys.stdout
+        print(f"root: {config.root}", file=info_stream)
+        print(f"data: {config.data_dir}", file=info_stream)
+        print(f"profile: {'present' if config.profile_path.exists() else 'missing'}",
+              file=info_stream)
+        print("playwright: lazy (install optional browser extra)", file=info_stream)
+        db_path = Path(args.db) if args.db else config.db_path
+        save_path = Path(args.save) if args.save else None
+        return run_doctor(
+            db_path,
+            as_json=bool(args.json),
+            save_path=save_path,
+            online=bool(args.online),
+        )
 
     if args.command == "admin":
         # Сохраняем CLI/headless-путь независимым от необязательной веб-панели.
