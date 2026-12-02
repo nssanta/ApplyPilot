@@ -1530,13 +1530,18 @@ def _split_action_ids(values: list[str] | None) -> list[str]:
 
 
 def _scan_source_list(args: argparse.Namespace, registry: Any) -> list[str]:
+    from .multisource import DEFAULT_SOURCES
+
+    available = set(registry.sources())
     if args.source:
         selected = list(dict.fromkeys(args.source))
     elif getattr(args, "sources", None) and args.sources != "all":
         selected = [value.strip() for value in args.sources.split(",") if value.strip()]
     else:
-        selected = [source for source in registry.sources() if source != "dreamjob.ru"]
-    unknown = [source for source in selected if source not in registry.sources()]
+        # Match the multi-source default: dead/unavailable sources stay out of
+        # the implicit scan but remain reachable with an explicit --source.
+        selected = [source for source in DEFAULT_SOURCES if source in available]
+    unknown = [source for source in selected if source not in available]
     if unknown:
         raise ValueError(f"unknown source(s): {', '.join(unknown)}")
     return selected

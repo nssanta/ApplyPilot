@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Iterable
@@ -43,6 +44,13 @@ class ScanSegment:
 
 class _BudgetExhausted(Exception):
     pass
+
+
+# ``scan`` requests ``items_on_page=50``; this is only the requested page size,
+# not a guarantee. HH can answer with fewer items per page, so pagination must
+# use the site's own ``totalResults`` (when present) or a short page as the end
+# signal instead of assuming every page contains 50 items.
+_HH_PAGE_SIZE = 50
 
 
 @dataclass
@@ -178,8 +186,12 @@ def scan(query: str, area: int = 113, page: int = 0, only_remote: bool = False,
             return ScanResult([], "failed", "hh.ru", "unrecognized vacancy search structure", query,
                               area, page, attempts=attempt, requests=budget.used)
         items = [_normalize(item) for item in result["vacancies"]]
+        # A missing ``totalResults`` is unknown, not zero: pagination must keep
+        # walking pages while a full page keeps coming back.
+        raw_total = result.get("totalResults")
+        total = int(raw_total) if raw_total is not None else None
         return ScanResult(items, "ok" if items else "empty", "hh.ru", "", query, area, page,
-                          int(result.get("totalResults") or 0), attempt, budget.used)
+                          total, attempt, budget.used)
     return ScanResult([], "failed", "hh.ru", "request budget exhausted", query, area, page,
                       attempts=attempts, requests=budget.used)
 
@@ -192,7 +204,8 @@ def scan_many(queries: Iterable[str], areas: Iterable[int], max_pages: int = 1,
               request_budget: int | None = None,
               order_by: str = "relevance",
               deadline: float | None = None,
-              search_field: str | None = "vacancy_name") -> tuple[list[dict[str, Any]], list[ScanSegment]]:
+              search_field: str | None = "vacancy_name",
+              already_fetched: int = 0) -> tuple[list[dict[str, Any]], list[ScanSegment]]:
     """Сканирует ограниченную матрицу запросов, регионов и страниц с диагностикой сегментов.
 
     ``request_budget`` ограничивает реальные поисковые HTTP-запросы, а не число
@@ -232,14 +245,25 @@ def scan_many(queries: Iterable[str], areas: Iterable[int], max_pages: int = 1,
             segment_error = ""
             pages_used = 0
             requests_used = 0
+            # The last page's full count tells us whether HH has more results
+            # behind the configured window. ``totalResults`` from the site is
+            # authoritative when present; a short page is the fallback end
+            # signal because the real per-page size may be below 50.
+            items_on_last_page = 0
+            page_size_estimate = 0
+            reported_total: int | None = None
+            exhausted = False
+            budget_stopped = False
             for page in range(start_page, start_page + pages):
                 if deadline is not None and time.monotonic() >= deadline:
                     segment_status = "truncated"
                     segment_error = "pass time budget reached"
+                    budget_stopped = True
                     break
                 if remaining_requests is not None and remaining_requests <= 0:
                     segment_status = "truncated"
                     segment_error = "search request budget reached"
+                    budget_stopped = True
                     break
                 if last_request_at is not None and pause_seconds:
                     elapsed = time.monotonic() - last_request_at
@@ -254,25 +278,66 @@ def scan_many(queries: Iterable[str], areas: Iterable[int], max_pages: int = 1,
                 if remaining_requests is not None:
                     remaining_requests -= result.requests
                 fetched += len(result.items)
+                items_on_last_page = len(result.items)
+                if result.items:
+                    page_size_estimate = max(page_size_estimate, len(result.items))
+                if result.total is not None:
+                    reported_total = result.total
                 segment_status = result.status
                 segment_error = result.error
+                new_on_page = 0
                 for item in result.items:
                     item["query_sources"] = sorted(set(item.get("query_sources", [])) | {query})
                     item["area_sources"] = sorted(set(item.get("area_sources", [])) | {area})
                     item["sort_sources"] = sorted(set(item.get("sort_sources", [])) | {order_by})
                     key = str(item.get("id") or "")
-                    if key:
-                        unique.setdefault(key, item)
-                        unique[key]["query_sources"] = sorted(set(unique[key].get("query_sources", [])) | {query})
-                        unique[key]["area_sources"] = sorted(set(unique[key].get("area_sources", [])) | {area})
-                        unique[key]["sort_sources"] = sorted(set(unique[key].get("sort_sources", [])) | {order_by})
-                if result.status != "ok" or len(result.items) < 50 or (
-                    result.total is not None and (page + 1) * 50 >= result.total
-                ):
+                    if not key:
+                        continue
+                    if key not in unique:
+                        unique[key] = item
+                        new_on_page += 1
+                    current = unique[key]
+                    current["query_sources"] = sorted(set(current.get("query_sources", [])) | {query})
+                    current["area_sources"] = sorted(set(current.get("area_sources", [])) | {area})
+                    current["sort_sources"] = sorted(set(current.get("sort_sources", [])) | {order_by})
+                if result.status != "ok":
                     break
-            if (segment_status == "ok" and pages_used >= pages and
-                    result.total is not None and pages_used * 50 < result.total):
-                segment_status = "truncated"
+                if not result.items:
+                    exhausted = True
+                    break
+                if new_on_page == 0:
+                    # HH re-serves the same IDs when a page parameter is
+                    # ignored or the public window is exhausted; continuing
+                    # would only spend budget on duplicates.
+                    exhausted = True
+                    break
+                # ``totalResults`` is authoritative. A page shorter than the
+                # previous one is NOT the end while the site says more rows
+                # remain: HH may legitimately return 48 items after 50. Only
+                # the accumulated count finishes the listing. A missing total
+                # falls back to the observed page size, never a hardcoded 50.
+                if reported_total is not None:
+                    if already_fetched + fetched >= reported_total:
+                        exhausted = True
+                        break
+                elif page_size_estimate and len(result.items) < page_size_estimate:
+                    exhausted = True
+                    break
+            # A page window that ended while HH still has data is a real
+            # truncation. A budget/time stop is already reported as truncated;
+            # a genuinely exhausted result set (empty last page, repeated IDs,
+            # or the site's total covered) is not.
+            if (segment_status == "ok" and not exhausted and not budget_stopped
+                    and pages_used >= pages):
+                if reported_total is not None:
+                    still_more = already_fetched + fetched < reported_total
+                else:
+                    # No total from the site: only a page filled to the
+                    # requested size is ambiguous enough to keep as truncated.
+                    # A short page is the natural end of the listing.
+                    still_more = items_on_last_page >= _HH_PAGE_SIZE
+                if still_more:
+                    segment_status = "truncated"
             segments.append(ScanSegment(query, area, pages_used, segment_status,
                                         fetched, segment_error, requests_used, order_by))
             if segment_status in {"failed", "captcha"}:
@@ -312,14 +377,63 @@ def _get_hh(client: requests.Session, url: str, *, params: dict[str, Any] | None
     return response, "too many redirects"
 
 
+_CAPTCHA_TITLE = re.compile(
+    r"(?i)(?:робот|robot|captcha|капч[аиуе]|доступ\s+ограничен|"
+    r"access\s+(?:is\s+)?(?:limited|denied)|too\s+many\s+requests)"
+)
+_CAPTCHA_CHALLENGE_TEXT = re.compile(
+    r"(?i)(?:подтвердите,?\s+что\s+вы\s+не\s+робот|are\s+you\s+a\s+robot|"
+    r"please\s+(?:confirm|verify).{0,40}(?:not\s+a\s+robot|human)|"
+    r"введите\s+(?:символы|код)\s+с\s+картинки|доступ\s+ограничен)"
+)
+_CAPTCHA_WIDGET_MARKERS = ("/captcha", "hhcaptcha", "g-recaptcha", "h-captcha", "smartcaptcha")
+
+
+def _looks_like_captcha(text: str, soup: BeautifulSoup | None = None) -> bool:
+    """Detects a real challenge page, not an i18n token in the HH bootstrap.
+
+    Every live HH page embeds localized strings such as
+    ``error.signup.captcha.invalid``. Matching the bare substring ``captcha``
+    against the whole HTML therefore turned every successful detail page into a
+    false positive. Only rendered challenge evidence counts here; the caller
+    additionally gives an extracted vacancy description precedence.
+    """
+    page = soup if soup is not None else BeautifulSoup(text or "", "html.parser")
+    for node in page.select("title, h1"):
+        label = node.get_text(" ", strip=True)
+        if label and _CAPTCHA_TITLE.search(label):
+            return True
+    for node in page.select("form, iframe, script[src], input, [class*='captcha'], [id*='captcha']"):
+        markup = str(node).casefold()
+        if any(marker in markup for marker in _CAPTCHA_WIDGET_MARKERS):
+            return True
+    visible = " ".join(
+        str(node) for node in page.find_all(string=True)
+        if getattr(node.parent, "name", "") not in {"script", "style", "noscript", "template"}
+    )
+    return bool(_CAPTCHA_CHALLENGE_TEXT.search(visible))
+
+
 def enrich_items(items: list[dict[str, Any]], limit: int = 0,
                  session: requests.Session | None = None,
                  pause_seconds: float = 0.0,
                  deadline: float | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    """Загружает полные описания для ограниченного числа нормализованных вакансий HH."""
+    """Загружает полные описания для ограниченного числа нормализованных вакансий HH.
+
+    На 403/429 и капче цикл аккуратно останавливается: оставшиеся карточки
+    получают статус ``blocked`` и не запрашиваются, чтобы не усугублять
+    ограничение платформы. Ретрай с backoff применяется только к 5xx/сети.
+    """
     client = session or requests.Session()
     errors: list[str] = []
     selected = items[:max(0, limit)]
+
+    def stop_blocked(reason: str, index: int) -> None:
+        errors.append(reason)
+        for remaining in selected[index:]:
+            if remaining.get("description_status") != "ok":
+                remaining["description_status"] = "blocked"
+
     for index, item in enumerate(selected):
         if deadline is not None and time.monotonic() >= deadline:
             errors.append("pass time budget reached")
@@ -357,9 +471,12 @@ def enrich_items(items: list[dict[str, Any]], limit: int = 0,
             continue
         assert response is not None
         if response.status_code in (403, 429):
+            # A rate limit or access block means the remaining requests will
+            # likely be refused too. Stop the pass carefully instead of
+            # hammering HH and turning a temporary limit into a hard block.
             item["description_status"] = f"http_{response.status_code}"
-            errors.append(f"{item.get('id', '')}: HTTP {response.status_code}")
-            continue
+            stop_blocked(f"{item.get('id', '')}: HTTP {response.status_code}", index + 1)
+            break
         if response.status_code != 200:
             item["description_status"] = f"http_{response.status_code}"
             errors.append(f"{item.get('id', '')}: HTTP {response.status_code}")
@@ -368,9 +485,16 @@ def enrich_items(items: list[dict[str, Any]], limit: int = 0,
         element = soup.select_one("[data-qa='vacancy-description']") or soup.select_one(".vacancy-description")
         description = element.get_text(" ", strip=True) if element else ""
         if description:
+            # A real vacancy body on HTTP 200 is never a CAPTCHA page. HH
+            # embeds i18n strings like ``error.signup.captcha.invalid`` on
+            # every page, so the challenge check must not run first.
             item["description"] = description
             item["description_status"] = "ok"
             item["description_source"] = "vacancy_page"
+        elif _looks_like_captcha(response.text, soup):
+            item["description_status"] = "captcha"
+            stop_blocked(f"{item.get('id', '')}: captcha challenge", index + 1)
+            break
         else:
             item["description_status"] = "missing"
             errors.append(f"{item.get('id', '')}: description not found")

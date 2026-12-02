@@ -48,7 +48,13 @@ SOURCE_LABELS = {
     "yandex.ru/jobs": "Карьера Яндекса",
     "dreamjob.ru": "DreamJob (HH mirror)",
 }
-DEFAULT_SOURCES = list(SOURCE_LABELS)
+# Default cycle only.  ``yandex.ru/jobs`` is kept out because anonymous
+# listing requests are regularly answered with a CAPTCHA/403, and ApplyPilot
+# never solves a CAPTCHA.  ``dreamjob.ru`` is a read-only HH mirror: scanning it
+# duplicates HH and cannot create a second application channel.  Both stay
+# registered and remain reachable with an explicit ``--source`` argument.
+DISABLED_DEFAULT_SOURCES = frozenset({"yandex.ru/jobs", "dreamjob.ru"})
+DEFAULT_SOURCES = [source for source in SOURCE_LABELS if source not in DISABLED_DEFAULT_SOURCES]
 
 # Discovery priority only, not a rejection filter: after AI/LLM/agent roles
 # are fetched, subsequent incremental runs also cover every other linked job.
@@ -223,6 +229,22 @@ def _segment_status(segments: Iterable[ScanSegment], item_count: int) -> str:
     if "truncated" in statuses:
         return "truncated"
     return "ok" if item_count else "empty_verified"
+
+
+def _cacheable_description(source: str, row: Mapping[str, Any]) -> bool:
+    """A cached body may replace a detail fetch only when it is complete.
+
+    Getmatch used to persist a 120-190 character SEO snippet as the
+    description. Reusing it would keep the card permanently truncated, so a
+    short Getmatch body is re-fetched with the fixed DOM parser. A cached body
+    without an employer is likewise re-fetched once to recover the company.
+    """
+    description = str(row.get("description") or "").strip()
+    if row.get("description_status") != "ok" or not description:
+        return False
+    if not str(row.get("company") or "").strip():
+        return False
+    return not (source == "getmatch.ru" and len(description) < 350)
 
 
 def _commit_deferred_cursors(filters: Mapping[str, Any]) -> list[str]:
@@ -544,12 +566,17 @@ def scan_source(config: AppConfig, track: str, profile: dict[str, Any], search: 
             remote=group.get("only_remote"), date_from=cutoff.date().isoformat(),
             pass_seconds=pass_seconds,
         )
+        # A live provider may need a reference time to resolve a day+month
+        # publication label (GeekJob) and a small backoff for transient 5xx.
+        # Fixture scans keep both disabled so tests stay deterministic/offline.
+        filters["reference_date"] = started.isoformat()
+        filters["fetch_retries"] = 0 if fixture_mode else 2
+        filters["retry_delay"] = 0.0 if fixture_mode else 2.0
         if source in {"career.habr.com", "getmatch.ru", "geekjob.ru"} and not fixture_mode:
             cached: dict[str, dict[str, Any]] = {}
             cache_cutoff = datetime.now(UTC) - timedelta(days=30)
             for old in store.list_campaign_vacancies(account, track, "all", 5000, source=source):
-                description = str(old.get("description") or "").strip()
-                if old.get("description_status") != "ok" or not description:
+                if not _cacheable_description(source, old):
                     continue
                 try:
                     checked = datetime.fromisoformat(str(old.get("last_checked_at") or ""))
@@ -1427,7 +1454,12 @@ def refresh_queue(config: AppConfig, track: str, profile: dict[str, Any],
             updates = {}
             for row in selected:
                 try:
-                    fresh = provider.inspect(row["id"], {"timeout": 20})
+                    fresh = provider.inspect(row["id"], {
+                        "timeout": 20,
+                        "reference_date": datetime.now(UTC).isoformat(),
+                        "fetch_retries": 2,
+                        "retry_delay": 2.0,
+                    })
                     if fresh and fresh.get("description"):
                         updates[row["id"]] = {**row, **fresh, "description_status": "ok"}
                     else:

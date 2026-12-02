@@ -1527,7 +1527,7 @@ class AdminApp:
             f'queries = {q_toml}\n'
             'areas = [113]  # HH: вся Россия; замени на нужные region ID при необходимости\n'
             'only_remote = false\ndays = 14\nmin_score = 0\n\n'
-            '[salary]\nfrom = 0\nmissing = "include"\n\n'
+            '# [salary] inherited from private/config/operating-policy.toml\n'
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")

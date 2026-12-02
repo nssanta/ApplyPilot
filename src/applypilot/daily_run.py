@@ -40,8 +40,13 @@ def _sources(requested: Iterable[str]) -> list[str]:
     chosen = list(requested)
     if chosen:
         return chosen
-    return [source for source in default_registry().sources()
-            if source == HH or source in ENABLE_FLAGS]
+    # The daily cycle uses the same default source set as the multi-source
+    # scanner: dead/unavailable sources (yandex.ru/jobs, dreamjob.ru) are not
+    # scanned implicitly, but remain reachable with an explicit --source.
+    from .multisource import DEFAULT_SOURCES
+
+    available = set(default_registry().sources())
+    return [source for source in DEFAULT_SOURCES if source in available]
 
 
 def _band(score: int) -> str:

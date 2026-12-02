@@ -479,27 +479,39 @@ def filter_candidates(raw_items: Iterable[dict[str, Any]], profile: dict[str, An
 
 def prioritize_for_enrichment(raw_items: Iterable[dict[str, Any]], profile: dict[str, Any],
                               limit: int = 100) -> list[Candidate]:
-    """Выбирает подходящие и пограничные строки для загрузки описаний.
+    """Выбирает карточки, которым нужно дочитать полное описание.
 
-    Намеренно сохраняет ``unknown`` без полного описания. Финальный plan всё равно
-    использует :func:`filter_candidates` и принимает только подтверждённые ``pass``.
+    Для карточек без полного текста решает только грубый title-префильтр:
+    явный не-IT мусор (продажи, маркетинг, курьер, HR, QA, 1С, Java-only и т.п.)
+    отбрасывается, а всё остальное ставится в очередь. Полный скоринг и
+    зарплатные ограничения намеренно не применяются: пока нет описания, они
+    опираются на неполный сниппет и выкидывают настоящих технических
+    кандидатов. Финальное решение всё равно принимает :func:`filter_candidates`.
     """
     result: list[Candidate] = []
     seen: set[str] = set()
     for raw in raw_items:
         candidate = score_vacancy(raw, profile)
         search = profile.get("search", profile)
-        provisional_role = (
-            bool(search.get("allow_description_role_match"))
-            and (not raw.get("description") or raw.get("description_status") in {"missing", "provisional"})
-            and set(candidate.hard_killers) <= {"role:title_not_target", "role:no_match"}
-        )
-        if not candidate.id or candidate.id in seen or (candidate.hard_killers and not provisional_role):
+        if not candidate.id or candidate.id in seen:
             continue
-        seen.add(candidate.id)
+        if _coarse_title_noise(candidate.name, search):
+            continue
+        if not _has_full_description(raw):
+            # No body yet: title-only role/stack killers are not evidence and
+            # must not starve the enrichment queue. The coarse prefilter above
+            # already dropped obvious junk; everything else is worth a detail
+            # fetch. The final decision still comes from filter_candidates once
+            # the full description exists.
+            seen.add(candidate.id)
+            result.append(candidate)
+            continue
+        if candidate.hard_killers:
+            continue
         decision = evaluate_search_filter(raw, search)
         if decision.status == "reject":
             continue
+        seen.add(candidate.id)
         result.append(candidate)
     # Provisional HH snippets often cap scores at 29 before full enrichment.
     # Rank by underlying role/stack evidence instead of treating every
@@ -513,6 +525,87 @@ def prioritize_for_enrichment(raw_items: Iterable[dict[str, Any]], profile: dict
 
     result.sort(key=enrichment_rank)
     return result[:max(0, limit)]
+
+
+def _has_full_description(raw: dict[str, Any]) -> bool:
+    return (str(raw.get("description_status") or "") == "ok"
+            and bool(str(raw.get("description") or "").strip()))
+
+
+_ENRICHMENT_NOISE_TITLE = re.compile(
+    r"(?i)(?<![a-zа-яё0-9])(?:"
+    r"курьер|courier|водител|driver|недвижим|риэлтор|real estate|"
+    r"hr|hrbp|рекрут|recruit|talent|sourcer|подбор\w* персонал|кадр|"
+    r"sales|продаж|продавец|sdr|bdr|business development|развити\w* бизнес|"
+    r"привлечени|account manager|аккаунт[- ]?менеджер|manager|менеджер|"
+    r"cmo|cpo|маркетолог|маркетинг|marketing|smm|seo|link builder|линкбилдер|"
+    r"директ|ppc|таргет|performance|growth|media.?buyer|медиабайер|медиабаинг|"
+    r"бренд|реклам|арт-?директор|"
+    r"support|поддержк|техподдержк|call.?center|колл[- ]?центр|оператор|"
+    r"юрист|lawyer|legal|договорн|бухгалтер|accountant|экономист|финанс|контролер|"
+    r"дизайнер|designer|artist|художник|видеомонтаж|монтажер|"
+    r"копирайтер|copywriter|редактор|\bwriter|писател|переводчик|translator|"
+    r"ассистент|assistant|секретар|помощник|амбассадор|ambassador|"
+    r"продюсер|producer|сценарист|content creator|контент-?менеджер|"
+    r"контент-?креатор|креатор|креатив|"
+    r"логист(?![a-zа-яё0-9])|закупк|снабжен|координатор|coordinator|"
+    r"преподавател|учител|тренер|mentor|ментор|наставник|методист|методолог|"
+    r"product owner(?![a-zа-яё0-9])|product builder|product manager|"
+    r"владелец продукт|продакт|"
+    r"продуктолог|product lead(?![a-zа-яё0-9])|"
+    r"project manager|проектн\w* менедж|delivery manager|"
+    r"аналитик(?![a-zа-яё0-9])|анализ(?![a-zа-яё0-9])|analyst|"
+    r"devops|девопс|sre|site reliability|security|безопасн|пентест|pentest|"
+    r"appsec|администратор|"
+    r"qa|тестиров|quality assurance|sdet|автотест|aso|"
+    r"1с|1c|bitrix|битрикс|"
+    r"руководител|начальник|лидер|тимлид|team lead(?![a-zа-яё0-9])|"
+    r"tech lead(?![a-zа-яё0-9])|lead(?![a-zа-яё0-9])|head of|"
+    r"architect(?![a-zа-яё0-9])|архитектор|технический директор|\bcto\b|principal|"
+    r"director(?![a-zа-яё0-9])|"
+    r"директор(?![a-zа-яё0-9])|chief|owner(?![a-zа-яё0-9])|владелец|"
+    r"trader|трейдер|технолог|мониторинг|клиническ|трафик|"
+    r"биолог|ботаник|миколог|зоолог|палеонтолог|эколог|медицин|врач|"
+    r"geo[- ]?специалист|партн|консультант|эксперт(?![a-zа-яё0-9])|"
+    r"доступ(?![a-zа-яё0-9])"
+    r")"
+)
+_LANGUAGE_ONLY_TITLE = re.compile(
+    r"(?i)(?<![a-z0-9])"
+    r"(?:java|javascript|php|\.net|c#|c\+\+|с\+\+|rust|kotlin|scala|swift|delphi|dart|elixir)"
+    r"(?![a-z0-9])"
+)
+_AI_PYTHON_SIGNAL = re.compile(
+    r"(?i)(?:python|fastapi|django|flask|asyncio|\bai\b|\bии\b|llm|rag|agent|агент|"
+    r"genai|mcp|нейросет|mlops|\bml\b|nlp|вайб|vibe|data scien|машинн)"
+)
+
+
+def _coarse_title_noise(title: str, search: dict[str, Any]) -> bool:
+    """Грубый title-префильтр: явный не-IT мусор не тратит detail-бюджет.
+
+    Намеренно НЕ применяет полные приватные ``exclude_titles`` /
+    ``exclude_title_patterns`` из search-конфига. Те правила выкалиброваны под
+    полный скоринг и на коротком provisional-сниппете дают ложные срабатывания
+    (например, HR-термин «обучению» выкидывал «разработчик по машинному
+    обучению»). Здесь решает только нейтральный словарь очевидно не-инженерных
+    ролей плюс недешёвый язык/стек без AI/Python-сигнала. Цель — не пропустить
+    технического кандидата, а не отсечь всё нецелевое точно: финальный отбор
+    всё равно делает :func:`filter_candidates` по полному описанию.
+    """
+    raw_title = str(title or "")
+    text = raw_title.casefold()
+    if _ENRICHMENT_NOISE_TITLE.search(raw_title):
+        return True
+    incompatible = [str(term) for term in search.get("incompatible_title_terms", []) or []
+                    if str(term).strip()]
+    primary = [str(term) for term in search.get("primary_role_terms", []) or []
+               if str(term).strip()]
+    if (incompatible and any(_title_term_present(term, text) for term in incompatible)
+            and not any(_title_term_present(term, text) for term in primary)):
+        return True
+    return bool(_LANGUAGE_ONLY_TITLE.search(raw_title)
+                and not _AI_PYTHON_SIGNAL.search(raw_title))
 
 
 def matches_search_filters(raw: dict[str, Any], search: dict[str, Any]) -> bool:

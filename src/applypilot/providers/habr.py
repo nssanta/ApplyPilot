@@ -9,6 +9,7 @@ a published salary by :func:`applypilot.providers.base.parse_salary`.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -231,26 +232,63 @@ def _detail_fixture(filters: Mapping[str, Any], native_id: str = "") -> Path | N
     return None
 
 
+_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+
+
+def _retry_settings(filters: Mapping[str, Any]) -> tuple[int, float]:
+    try:
+        retries = int(filters.get("fetch_retries", 0) or 0)
+    except (TypeError, ValueError):
+        retries = 0
+    try:
+        delay = float(filters.get("retry_delay", 0) or 0)
+    except (TypeError, ValueError):
+        delay = 0.0
+    return max(0, min(retries, 3)), max(0.0, min(delay, 30.0))
+
+
+def _pace(filters: Mapping[str, Any]) -> None:
+    try:
+        pause = float(filters.get("pause_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        pause = 0.0
+    if pause > 0:
+        time.sleep(min(pause, 5.0))
+
+
 def _fetch(
-    session: Any, url: str, timeout: float
+    session: Any, url: str, timeout: float, filters: Mapping[str, Any] | None = None,
 ) -> tuple[str | None, str, str, int]:
     client = session or requests.Session()
-    try:
-        response = client.get(
-            url, timeout=timeout, headers={"User-Agent": _USER_AGENT}
-        )
-    except requests.RequestException:
-        return None, "failed", "network error", 1
+    retries, delay = _retry_settings(filters or {})
+    attempts = 0
+    response = None
+    for attempt in range(retries + 1):
+        attempts += 1
+        try:
+            response = client.get(
+                url, timeout=timeout, headers={"User-Agent": _USER_AGENT}
+            )
+        except requests.RequestException:
+            if attempt < retries:
+                time.sleep(delay * (2 ** attempt))
+                continue
+            return None, "failed", "network error", attempts
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status in _TRANSIENT_STATUSES and attempt < retries:
+            time.sleep(delay * (2 ** attempt))
+            continue
+        break
     status = int(getattr(response, "status_code", 0) or 0)
     if status == 403:
-        return None, "blocked", "HTTP 403 access limited", 1
+        return None, "blocked", "HTTP 403 access limited", attempts
     if status == 429:
-        return None, "blocked", "HTTP 429 rate limited", 1
+        return None, "blocked", "HTTP 429 rate limited", attempts
     if status >= 500:
-        return None, "failed", f"HTTP {status}", 1
+        return None, "failed", f"HTTP {status}", attempts
     if status != 200:
-        return None, "failed", f"HTTP {status}", 1
-    return str(getattr(response, "text", "") or ""), "ok", "", 1
+        return None, "failed", f"HTTP {status}", attempts
+    return str(getattr(response, "text", "") or ""), "ok", "", attempts
 
 
 def _challenge(html: str) -> bool:
@@ -548,7 +586,8 @@ class HabrProvider:
                         page_window_exhausted = False
                         break
                     page_url = self._list_url(slug, page)
-                    html, status, error, used = _fetch(session, page_url, timeout)
+                    _pace(filters)
+                    html, status, error, used = _fetch(session, page_url, timeout, filters)
                     if html is None:
                         segments.append(
                             segment(
@@ -607,9 +646,13 @@ class HabrProvider:
         return list(collected.values()), segments
 
     def _list_url(self, slug: str, page: int) -> str:
-        path = f"/vacancies/skills/{quote(slug, safe='+._-')}" if slug else "/vacancies"
-        url = self.base_url + path
-        return f"{url}?page={page}" if page > 1 else url
+        if slug:
+            url = f"{self.base_url}/vacancies/skills/{quote(slug, safe='+._-')}"
+            return f"{url}?page={page}" if page > 1 else url
+        url = f"{self.base_url}/vacancies"
+        # The public catalogue ignores ``?page`` without ``type=all`` and
+        # silently re-serves page one, which looked like a pagination break.
+        return f"{url}?page={page}&type=all" if page > 1 else url
 
     def _parse_list(
         self, html: str
@@ -636,6 +679,11 @@ class HabrProvider:
 
     def _parse_card(self, card: Any) -> dict[str, Any]:
         link = card.select_one(".vacancy-card__title-link")
+        if link is None:
+            for anchor in card.select("a[href*='/vacancies/']"):
+                if re.search(r"/vacancies/\d+", str(anchor.get("href") or "")):
+                    link = anchor
+                    break
         if link is None:
             return {}
         href = str(link.get("href") or "")
@@ -743,7 +791,8 @@ class HabrProvider:
                 break
             attempted += 1
             url = str(item.get("url") or "")
-            html, status, _error, _used = _fetch(session, url, timeout)
+            _pace(filters)
+            html, status, _error, _used = _fetch(session, url, timeout, filters)
             if html is None:
                 if status == "blocked":
                     blocked += 1
@@ -793,10 +842,16 @@ class HabrProvider:
         self, html: str, *, url: str = "", native_id: str = ""
     ) -> dict[str, Any]:
         soup = BeautifulSoup(html, "html.parser")
-        title_node = soup.select_one("h1.page-title__title")
-        if title_node is None:
-            return {}
-        name = clean_text(title_node.get_text(" ", strip=True))
+        title_node = soup.select_one("h1.page-title__title") or soup.select_one("h1")
+        name = clean_text(title_node.get_text(" ", strip=True)) if title_node else ""
+        if not name:
+            meta = soup.select_one(
+                "meta[property='og:title'], meta[name='twitter:title']"
+            )
+            if meta is not None:
+                name = re.split(
+                    r"\s+[—–-]\s+", clean_text(meta.get("content")), maxsplit=1,
+                )[0].strip()
         if not name:
             return {}
         native_id = clean_text(native_id)
@@ -809,7 +864,12 @@ class HabrProvider:
         if not native_id:
             return {}
         salary = _parse_salary_text(soup.select_one(".vacancy-header__salary"))
-        desc_node = soup.select_one(".vacancy-description__text")
+        desc_node = (
+            soup.select_one(".vacancy-description__text")
+            or soup.select_one(".vacancy-description")
+            or soup.select_one(".style-ugc")
+            or soup.select_one("[data-testid='vacancy-description']")
+        )
         description = (
             clean_text(desc_node.get_text(" ", strip=True)) if desc_node is not None else ""
         )
@@ -823,6 +883,10 @@ class HabrProvider:
             company_node = soup.select_one(".vacancy-company__title")
             if company_node is not None:
                 company = clean_text(company_node.get_text(" ", strip=True))
+        if not company:
+            anchor = soup.select_one("a[href^='/companies/']")
+            if anchor is not None:
+                company = clean_text(anchor.get_text(" ", strip=True))
         time_node = soup.select_one(".vacancy-header__date time[datetime]")
         if time_node is None:
             time_node = soup.select_one("time[datetime]")
@@ -869,7 +933,7 @@ class HabrProvider:
             )
         url = _habr_url(native_id)
         html, _status, _error, _used = _fetch(
-            filters.get("session"), url, _timeout(filters)
+            filters.get("session"), url, _timeout(filters), filters
         )
         if html is None:
             return {}

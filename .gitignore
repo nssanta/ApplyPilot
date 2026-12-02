@@ -43,3 +43,6 @@ htmlcov/
 .idea/
 .vscode/
 .DS_Store
+
+# Agent tooling state
+.commandcode/

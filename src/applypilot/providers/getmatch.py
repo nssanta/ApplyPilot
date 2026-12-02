@@ -407,25 +407,69 @@ def _sitemap_fixture_text(filters: Mapping[str, Any]) -> str | None:
     return None
 
 
+_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+
+
+def _retry_settings(filters: Mapping[str, Any]) -> tuple[int, float]:
+    """Returns bounded ``(retries, delay)`` for transient live failures.
+
+    Fixture/direct provider calls set neither knob, so tests never sleep.  The
+    scanner opts into a small backoff for real HTTP by passing ``fetch_retries``
+    and ``retry_delay``.
+    """
+    try:
+        retries = int(filters.get("fetch_retries", 0) or 0)
+    except (TypeError, ValueError):
+        retries = 0
+    try:
+        delay = float(filters.get("retry_delay", 0) or 0)
+    except (TypeError, ValueError):
+        delay = 0.0
+    return max(0, min(retries, 3)), max(0.0, min(delay, 30.0))
+
+
+def _pace(filters: Mapping[str, Any]) -> None:
+    """Human tempo between live detail requests; zero in fixture/direct runs."""
+    try:
+        pause = float(filters.get("pause_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        pause = 0.0
+    if pause > 0:
+        time.sleep(min(pause, 5.0))
+
+
 def _fetch(
     filters: Mapping[str, Any], url: str, timeout: float
 ) -> tuple[str | None, str, str, int]:
     client = filters.get("session") or requests.Session()
-    try:
-        response = client.get(url, timeout=timeout, headers={"User-Agent": _USER_AGENT})
-    except requests.RequestException:
-        return None, "failed", "network error", 1
+    retries, delay = _retry_settings(filters)
+    attempts = 0
+    response = None
+    for attempt in range(retries + 1):
+        attempts += 1
+        try:
+            response = client.get(url, timeout=timeout, headers={"User-Agent": _USER_AGENT})
+        except requests.RequestException:
+            if attempt < retries:
+                time.sleep(delay * (2 ** attempt))
+                continue
+            return None, "failed", "network error", attempts
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status in _TRANSIENT_STATUSES and attempt < retries:
+            time.sleep(delay * (2 ** attempt))
+            continue
+        break
     status = int(getattr(response, "status_code", 0) or 0)
     if status == 403:
-        return None, "blocked", "HTTP 403 access limited", 1
+        return None, "blocked", "HTTP 403 access limited", attempts
     if status == 429:
-        return None, "blocked", "HTTP 429 rate limited", 1
+        return None, "blocked", "HTTP 429 rate limited", attempts
     if status >= 400:
-        return None, "failed", f"HTTP {status}", 1
+        return None, "failed", f"HTTP {status}", attempts
     text = getattr(response, "text", "") or ""
     if not clean_text(text):
-        return None, "failed", "empty response", 1
-    return text, "ok", "", 1
+        return None, "failed", "empty response", attempts
+    return text, "ok", "", attempts
 
 
 # Getmatch shows the archive banner in Russian or English depending on the
@@ -493,6 +537,55 @@ def _json_company(job: Mapping[str, Any]) -> str:
     if isinstance(organization, Mapping):
         return clean_text(organization.get("name") or organization.get("legalName"))
     return clean_text(organization)
+
+
+# Getmatch renders the employer in several places and translates the template
+# with the visitor locale.  Live anonymous pages are often English
+# (``<h2>in Pygma.me</h2>``), while saved/Russian pages use ``в``.  The site no
+# longer publishes a ``JobPosting`` JSON-LD, so DOM evidence is authoritative.
+_GENERIC_COMPANY = frozenset({
+    "", "company", "компания", "getmatch", "логотип компании", "company logo",
+})
+_COMPANY_IN_RE = re.compile(r"^(?:в|in)\s+(.+)$", re.IGNORECASE)
+_COMPANY_ABOUT_RE = re.compile(r"^(?:о компании|about company)\s*(.+)$", re.IGNORECASE)
+_COMPANY_META_RE = re.compile(
+    r"(?:работа\s+в\s+компании|work(?:ing)?\s+at)\s+([^,.—–|]+)", re.IGNORECASE
+)
+
+
+def _company_from_dom(soup: BeautifulSoup) -> str:
+    """Extracts the employer from the detail DOM without guessing from a title."""
+    for anchor in soup.select("a[href^='/companies/']"):
+        text = clean_text(anchor.get_text(" ", strip=True))
+        if text and text.casefold() not in _GENERIC_COMPANY:
+            return text
+    for heading in soup.select("h2"):
+        text = clean_text(heading.get_text(" ", strip=True))
+        match = _COMPANY_ABOUT_RE.match(text)
+        if match:
+            value = clean_text(match.group(1))
+            if value.casefold() not in _GENERIC_COMPANY:
+                return value
+    for heading in soup.select("h2"):
+        text = clean_text(heading.get_text(" ", strip=True))
+        match = _COMPANY_IN_RE.match(text)
+        if match:
+            value = clean_text(match.group(1))
+            if value and value.casefold() not in _GENERIC_COMPANY:
+                return value
+    for image in soup.select(
+        ".b-company-logotype img[alt], .b-company-logotype-container img[alt]"
+    ):
+        alt = clean_text(image.get("alt"))
+        if alt and alt.casefold() not in _GENERIC_COMPANY:
+            return alt
+    for node in soup.select("meta[property='og:title'], meta[property='og:description']"):
+        match = _COMPANY_META_RE.search(str(node.get("content") or ""))
+        if match:
+            value = clean_text(match.group(1))
+            if value and value.casefold() not in _GENERIC_COMPANY:
+                return value
+    return ""
 
 
 def _json_description(job: Mapping[str, Any]) -> str:
@@ -617,11 +710,7 @@ class GetMatchProvider:
         if not title:
             return None
         if not company:
-            for heading in soup.select("h2"):
-                text = clean_text(heading.get_text(" ", strip=True))
-                if text.casefold().startswith("в "):
-                    company = text[2:].strip()
-                    break
+            company = _company_from_dom(soup)
         if not salary:
             salary_node = soup.select_one(".b-vacancy-header h3, .vacancy-header h3, h3")
             if salary_node is not None:
@@ -630,15 +719,19 @@ class GetMatchProvider:
             location = soup.select_one(".b-location, .b-vacancy-locations, .vacancy-locations")
             if location is not None:
                 area = clean_text(location.get_text(" | ", strip=True))
-        if not description:
-            parts: list[str] = []
-            for selector in (".b-vacancy-description", ".vacancy-description",
-                             ".b-vacancy-short-description"):
-                for node in soup.select(selector):
-                    text = clean_text(node.get_text(" ", strip=True))
-                    if text and not any(text in part or part in text for part in parts):
-                        parts.append(text)
-            description = " ".join(parts)
+        # JSON-LD/meta often carries only a short SEO snippet. The rendered
+        # DOM is authoritative, so extract it on every page and keep whichever
+        # body is longer instead of trusting the first non-empty field.
+        parts: list[str] = []
+        for selector in (".b-vacancy-description", "[class*='vacancy-description']",
+                         ".b-vacancy-short-description"):
+            for node in soup.select(selector):
+                text = clean_text(node.get_text(" ", strip=True))
+                if text and not any(text in part or part in text for part in parts):
+                    parts.append(text)
+        dom_description = " ".join(parts)
+        if len(dom_description) > len(description):
+            description = dom_description
         skills: list[str] = []
         stack = soup.select_one(".b-vacancy-stack")
         if stack is not None:
@@ -853,6 +946,7 @@ class GetMatchProvider:
                     truncated = True
                     truncation_reason = "request budget reached"
                     break
+                _pace(filters)
                 html, fetch_status, error, used = _fetch(filters, row["url"], _timeout(filters))
                 requests_used += used
                 if html is None:
@@ -898,7 +992,14 @@ class GetMatchProvider:
             sitemap_status = "ok"
         detail_status = "ok"
         if items:
-            detail_status = "partial" if errors or truncated else "ok"
+            # A bounded pass that stopped on its own details/request window is
+            # resumable, not broken.  Only a real fetch/parse error is partial.
+            if errors:
+                detail_status = "partial"
+            elif truncated:
+                detail_status = "truncated"
+            else:
+                detail_status = "ok"
         elif blocked:
             detail_status = "blocked"
         elif errors:
@@ -981,6 +1082,7 @@ class GetMatchProvider:
             if not budget.take():
                 truncated = True
                 break
+            _pace(filters)
             html, status, error, used = _fetch(filters, url, _timeout(filters))
             requests_used += used
             if html is None:
@@ -1007,7 +1109,9 @@ class GetMatchProvider:
                 refreshed_ids=new_seen - archived_seen, archived_ids=archived_seen,
             )
         if items:
-            status = "partial" if errors or truncated else "ok"
+            # A bounded linked pass that stopped on its own request/time window
+            # is resumable; only a real fetch error makes it partial.
+            status = "partial" if errors else ("truncated" if truncated else "ok")
         elif blocked:
             status = "blocked"
         elif errors:

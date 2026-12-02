@@ -197,3 +197,15 @@ def test_apply_queue_and_input_exclude_viewed_bad_and_handled_items(tmp_path):
     assert queue_ids == {"manual", "blocked", "open"}
     assert sendable_ids == {"open"}
     assert apply_ids == {"open"}
+
+
+def test_new_track_search_inherits_salary_from_operating_policy(tmp_path):
+    app = AdminApp(AppConfig.discover(root=tmp_path))
+
+    result = app.add_track({"key": "inherits", "label": "Inherits", "queries": "Python"})
+
+    assert result["ok"] is True
+    search_text = (tmp_path / result["search"]).read_text(encoding="utf-8")
+    assert "\n[salary]\n" not in search_text
+    assert "from = 0" not in search_text
+    assert "# [salary] inherited from private/config/operating-policy.toml" in search_text

@@ -13,11 +13,32 @@ from .presets import ROLE_PRESETS, resolve_search
 VALID_MISSING_SALARY = {"include", "exclude", "only"}
 VALID_SALARY_POLICY = {"possible", "guaranteed"}
 VALID_SORT_MODES = {"relevance", "newest", "balanced"}
+DEFAULT_SALARY: dict[str, Any] = {
+    "currency": "RUR", "from": 0, "missing": "include", "policy": "possible",
+}
 DEFAULT_SEARCH: dict[str, Any] = {
     "areas": [113], "max_pages": 20, "request_budget": 500, "details_limit": 500,
     "days": 7, "only_remote": False, "min_score": 0, "sort_mode": "relevance",
-    "salary": {"currency": "RUR", "from": 0, "missing": "include", "policy": "possible"},
+    "salary": dict(DEFAULT_SALARY),
 }
+
+
+def merge_policy_salary(search: dict[str, Any], policy_salary: dict[str, Any] | None) -> dict[str, Any]:
+    """Наследует поля ``[salary]`` из operating policy, не перекрывая явный search.toml.
+
+    ``operating-policy.toml`` — единственный источник чисел зарплаты. Явное
+    значение в search-конфиге (например, в тестовом search.toml) приоритетно
+    поле за полем; политика заполняет только пропуски.
+    """
+    if not policy_salary:
+        return dict(search)
+    values = dict(search)
+    explicit = values.get("salary")
+    if explicit is not None and not isinstance(explicit, dict):
+        # validate_search later reports the malformed table; do not guess.
+        return values
+    values["salary"] = {**DEFAULT_SALARY, **policy_salary, **(explicit or {})}
+    return values
 
 
 class ConfigError(ValueError):
@@ -153,11 +174,30 @@ class AppConfig:
         if not self.search_path or not self.search_path.exists():
             return {}
         with self.search_path.open("rb") as fh:
-            return tomllib.load(fh)
+            raw = tomllib.load(fh)
+        return merge_policy_salary(raw, self.salary_policy())
 
     @property
     def policy_path(self) -> Path:
         return self.root / "private/config/operating-policy.toml"
+
+    def salary_policy(self) -> dict[str, Any]:
+        """Возвращает секцию ``[salary]`` из operating-policy, если она есть.
+
+        Числа зарплаты живут только в ``operating-policy.toml``; search-конфиги
+        наследуют эту секцию через :func:`merge_policy_salary`. Ошибку чтения
+        политики не скрываем от поиска: неверный источник правды должен быть
+        заметен, а не превращаться в нулевую планку.
+        """
+        if not self.policy_path.exists():
+            return {}
+        try:
+            with self.policy_path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigError(f"invalid operating policy: {exc}") from exc
+        salary = data.get("salary")
+        return dict(salary) if isinstance(salary, dict) else {}
 
     def load_policy(self) -> dict[str, Any]:
         """Load the optional machine-readable operating policy.

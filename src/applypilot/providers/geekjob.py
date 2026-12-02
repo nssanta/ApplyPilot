@@ -8,7 +8,9 @@ detail pages at ``/vacancy/<id>``.  The provider never calls the site's
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -87,6 +89,125 @@ def _request_budget(filters: Mapping[str, Any]) -> int | None:
         return None
 
 
+_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+_MONTHS = {
+    "января": 1, "январь": 1, "февраля": 2, "февраль": 2, "марта": 3, "март": 3,
+    "апреля": 4, "апрель": 4, "мая": 5, "май": 5, "июня": 6, "июнь": 6,
+    "июля": 7, "июль": 7, "августа": 8, "август": 8, "сентября": 9, "сентябрь": 9,
+    "октября": 10, "октябрь": 10, "ноября": 11, "ноябрь": 11,
+    "декабря": 12, "декабрь": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11,
+    "december": 12,
+}
+
+
+def _reference_datetime(filters: Mapping[str, Any]) -> datetime | None:
+    """Reads the caller-provided scan reference; direct fixture calls omit it."""
+    raw = filters.get("reference_date")
+    if not raw:
+        return None
+    try:
+        reference = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=UTC)
+    return reference.astimezone(UTC)
+
+
+def _publication_from_display(value: Any, reference: datetime | None) -> str:
+    """Resolves GeekJob's day+month label to the most recent real date.
+
+    The site never renders a year or a ``datetime`` attribute, so the caller
+    supplies the scan reference.  Without it the provider does not guess.
+    """
+    if reference is None:
+        return ""
+    text = clean_text(value).casefold()
+    if not text:
+        return ""
+    if text in {"сегодня", "today"}:
+        day = reference.date()
+    elif text in {"вчера", "yesterday"}:
+        day = (reference - timedelta(days=1)).date()
+    else:
+        match = re.match(r"(\d{1,2})\s+([а-яёa-z]+)", text)
+        if not match:
+            return ""
+        value_day = int(match.group(1))
+        month = _MONTHS.get(match.group(2).rstrip("."))
+        if not month:
+            return ""
+        try:
+            candidate = datetime(reference.year, month, value_day, 12, tzinfo=UTC)
+        except ValueError:
+            return ""
+        if candidate > reference + timedelta(days=1):
+            try:
+                candidate = datetime(reference.year - 1, month, value_day, 12, tzinfo=UTC)
+            except ValueError:
+                return ""
+        day = candidate.date()
+    return datetime(day.year, day.month, day.day, 12, tzinfo=UTC).isoformat()
+
+
+def _retry_settings(filters: Mapping[str, Any]) -> tuple[int, float]:
+    try:
+        retries = int(filters.get("fetch_retries", 0) or 0)
+    except (TypeError, ValueError):
+        retries = 0
+    try:
+        delay = float(filters.get("retry_delay", 0) or 0)
+    except (TypeError, ValueError):
+        delay = 0.0
+    return max(0, min(retries, 3)), max(0.0, min(delay, 30.0))
+
+
+def _pace(filters: Mapping[str, Any]) -> None:
+    try:
+        pause = float(filters.get("pause_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        pause = 0.0
+    if pause > 0:
+        time.sleep(min(pause, 5.0))
+
+
+def _fetch(
+    session: Any, url: str, timeout: float, filters: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str, str, int]:
+    client = session or requests.Session()
+    retries, delay = _retry_settings(filters or {})
+    attempts = 0
+    response = None
+    for attempt in range(retries + 1):
+        attempts += 1
+        try:
+            response = client.get(
+                url, timeout=timeout, headers={"User-Agent": _USER_AGENT}
+            )
+        except requests.RequestException:
+            if attempt < retries:
+                time.sleep(delay * (2 ** attempt))
+                continue
+            return None, "failed", "network error", attempts
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status in _TRANSIENT_STATUSES and attempt < retries:
+            time.sleep(delay * (2 ** attempt))
+            continue
+        break
+    status = int(getattr(response, "status_code", 0) or 0)
+    if status == 403:
+        return None, "blocked", "HTTP 403 access limited", attempts
+    if status == 429:
+        return None, "blocked", "HTTP 429 rate limited", attempts
+    if status >= 500:
+        return None, "failed", f"HTTP {status}", attempts
+    if status != 200:
+        return None, "failed", f"HTTP {status}", attempts
+    return str(getattr(response, "text", "") or ""), "ok", "", attempts
+
+
 def _fixture_comment_url(html: str) -> str:
     match = re.search(r"URL:\s*(https://[^\s;]+)", html[:1500])
     return match.group(1) if match else ""
@@ -131,28 +252,6 @@ def _detail_fixture(filters: Mapping[str, Any], native_id: str = "") -> Path | N
         if candidate.is_file():
             return candidate
     return None
-
-
-def _fetch(
-    session: Any, url: str, timeout: float
-) -> tuple[str | None, str, str, int]:
-    client = session or requests.Session()
-    try:
-        response = client.get(
-            url, timeout=timeout, headers={"User-Agent": _USER_AGENT}
-        )
-    except requests.RequestException:
-        return None, "failed", "network error", 1
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status == 403:
-        return None, "blocked", "HTTP 403 access limited", 1
-    if status == 429:
-        return None, "blocked", "HTTP 429 rate limited", 1
-    if status >= 500:
-        return None, "failed", f"HTTP {status}", 1
-    if status != 200:
-        return None, "failed", f"HTTP {status}", 1
-    return str(getattr(response, "text", "") or ""), "ok", "", 1
 
 
 def _challenge(html: str) -> bool:
@@ -373,12 +472,14 @@ class GeekJobProvider:
 
     def __init__(self) -> None:
         self.description_cache: dict[str, dict[str, Any]] = {}
+        self.reference_datetime: datetime | None = None
 
     def discover(
         self, filters: Mapping[str, Any]
     ) -> tuple[list[dict[str, Any]], list[ScanSegment]]:
         filters = dict(filters or {})
         self.description_cache = {}
+        self.reference_datetime = _reference_datetime(filters)
         max_pages = _bounded_int(filters, ("max_pages", "pages"), 1, _MAX_PAGES, 1)
         start_page = _bounded_int(filters, ("start_page",), 1, 100_000, 1)
         max_details = _bounded_int(
@@ -442,7 +543,8 @@ class GeekJobProvider:
                     page_window_exhausted = False
                     break
                 page_url = self._list_url(page)
-                html, status, error, used = _fetch(session, page_url, timeout)
+                _pace(filters)
+                html, status, error, used = _fetch(session, page_url, timeout, filters)
                 if html is None:
                     segments.append(
                         segment(
@@ -548,10 +650,17 @@ class GeekJobProvider:
         )
         location = _location(card, salary_text)
         time_node = card.select_one("time")
+        published_display = clean_text(
+            time_node.get_text(" ", strip=True) if time_node is not None else ""
+        )
         published = ""
         datetime_node = card.select_one("time[datetime]")
         if datetime_node is not None:
             published = parse_iso_datetime(datetime_node.get("datetime"))
+        if not published:
+            # GeekJob renders only "22 октября"; resolve it against the scan
+            # reference so the scorer can verify the publication window.
+            published = _publication_from_display(published_display, self.reference_datetime)
         return self.normalize(
             {
                 "native_id": native_id,
@@ -568,9 +677,7 @@ class GeekJobProvider:
                     value for value in (remote_label, location) if value
                 ),
                 "published": published,
-                "published_display": clean_text(
-                    time_node.get_text(" ", strip=True) if time_node is not None else ""
-                ),
+                "published_display": published_display,
                 "description_status": "missing",
                 "remote_evidence": "site_badge" if remote_label else "area_only",
                 "apply_status": "needs_live_validation",
@@ -656,7 +763,8 @@ class GeekJobProvider:
                 break
             attempted += 1
             url = str(item.get("url") or "")
-            html, status, _error, _used = _fetch(session, url, timeout)
+            _pace(filters)
+            html, status, _error, _used = _fetch(session, url, timeout, filters)
             if html is None:
                 if status == "blocked":
                     blocked += 1
@@ -745,6 +853,7 @@ class GeekJobProvider:
         published_display = clean_text(
             time_node.get_text(" ", strip=True) if time_node is not None else ""
         )
+        published = _publication_from_display(published_display, self.reference_datetime)
         skills = [
             clean_text(link.get_text(" ", strip=True))
             for link in article.select(".tags-list a.chip")
@@ -763,6 +872,7 @@ class GeekJobProvider:
                 "remote_text": " ".join(
                     value for value in (jobformat, location, description[:600]) if value
                 ),
+                "published": published,
                 "published_display": published_display,
                 "skills": skills,
                 "respond_button": article.select_one("a.respondbtn") is not None,
@@ -775,6 +885,7 @@ class GeekJobProvider:
         self, native_id: str, filters: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         filters = dict(filters or {})
+        self.reference_datetime = _reference_datetime(filters)
         path = _detail_fixture(filters, native_id)
         if path is not None:
             html = path.read_text(encoding="utf-8")
@@ -785,7 +896,7 @@ class GeekJobProvider:
             )
         url = _geekjob_url(native_id)
         html, _status, _error, _used = _fetch(
-            filters.get("session"), url, _timeout(filters)
+            filters.get("session"), url, _timeout(filters), filters
         )
         if html is None:
             return {}

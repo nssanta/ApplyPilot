@@ -92,6 +92,9 @@ class HhSearchAdapter:
 
         # Cover the saved page for every query/area before spending budget on
         # deeper pages. Null cursors mean that segment was already completed.
+        # Remember the index of each first-page segment so a later continuation
+        # which reaches the end of the listing can clear its stale truncation.
+        first_segment_index: dict[tuple[str, int], int] = {}
         for query in queries:
             for area in areas:
                 key = self.page_key(str(query), int(area), order)
@@ -104,6 +107,8 @@ class HhSearchAdapter:
                     request_budget=remaining, **base,
                 )
                 collect(rows)
+                if parts:
+                    first_segment_index[(str(query), int(area))] = len(segments)
                 segments.extend(parts)
                 used = sum(part.requests for part in parts)
                 if remaining is not None:
@@ -117,15 +122,38 @@ class HhSearchAdapter:
             for query, area, next_page in continuations:
                 if remaining is not None and remaining <= 0:
                     break
+                index = first_segment_index.get((query, area))
+                # The continuation starts at a later page, so the site's
+                # totalResults must be compared with the rows already read.
+                # Without this offset an exactly drained listing looks
+                # truncated because only the continuation's own page window
+                # is counted.
+                already_fetched = segments[index].items if index is not None else 0
                 rows, parts = scan_many(
                     [query], [area], pages - 1, start_page=next_page,
-                    request_budget=remaining, **base,
+                    request_budget=remaining, already_fetched=already_fetched, **base,
                 )
                 collect(rows)
                 segments.extend(parts)
                 used = sum(part.requests for part in parts)
                 if remaining is not None:
                     remaining = max(0, remaining - used)
+                # Clear the first page's truncation only when the deeper scan
+                # reached a real terminal state: the last page covered the
+                # site's total or HH returned an empty page. A max_pages or
+                # budget stop is still truncated and must stay visible.
+                continuation_done = bool(parts) and all(
+                    part.status in {"ok", "empty"} and not part.error for part in parts
+                )
+                if continuation_done and index is not None:
+                    first = segments[index]
+                    if first.status == "truncated":
+                        segments[index] = ScanSegment(
+                            first.query, first.area, first.pages + sum(p.pages for p in parts),
+                            "ok", first.items + sum(p.items for p in parts),
+                            first.error, first.requests + sum(p.requests for p in parts),
+                            first.order_by,
+                        )
         return list(unique.values()), segments
 
     def normalize(self, raw: Mapping[str, Any]) -> dict[str, Any]:
