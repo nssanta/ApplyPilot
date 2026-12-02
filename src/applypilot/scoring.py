@@ -69,6 +69,63 @@ class FilterDecision:
     fields: tuple[str, ...] = ()
 
 
+# Evidence a search card proves by itself and that a missing body cannot soften:
+# an explicit lead title or a role family from the neutral non-IT dictionary.
+# Calibrated ``preset_noise`` substrings are deliberately absent: they contain
+# terms like "обучению" that also match real ML titles, so without a body they
+# cannot justify a rejection.  ``stack:title_incompatible`` is also softened,
+# because the Stage-2 rule only allows non-IT junk and lead titles to reject an
+# unenriched card.
+_EXPLICIT_TITLE_EVIDENCE = (
+    "hard:lead_title",
+    "hard:non_it_title",
+    "noise:",
+)
+# A technical role can name a non-IT word in a parenthetical ("Python Developer
+# (php)", "Backend Developer (1С)") without becoming a sales/QA posting.  The
+# parenthetical is ignored for the neutral-dictionary check; the role word
+# outside it still decides.
+_PARENTHETICAL = re.compile(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}")
+# Explicit leadership titles are outside the owner's track.  ``\w`` boundaries
+# keep "leading" ("AI Engineer, leading model evaluation", "a leading bank")
+# from being caught, while "Lead", "Team Lead", "Tech Lead", "Head of",
+# "Principal", "Architect", "Ведущий разработчик", "Тимлид" are blocked.
+_LEAD_TITLE = re.compile(
+    r"(?<!\w)(?:lead|head\s+of|principal|architect)(?!\w)"
+    r"|(?<!\w)(?:ведущ\w*|архитектор\w*|тимлид\w*|техлид\w*|руководител\w*)",
+    re.IGNORECASE,
+)
+
+
+def _description_incomplete(raw: dict[str, Any]) -> bool:
+    """True when only a search card, not the vacancy body, was observed.
+
+    Stage 2 is explicit: ``description_status != "ok"`` means the role was never
+    read in full (``missing``, ``provisional``, ``snippet``, ``http_403`` ...).
+    ``telegram`` carries a real body; older payloads without the field but with
+    text are treated as complete.
+    """
+    status = str(raw.get("description_status") or "").strip().casefold()
+    if status in {"ok", "telegram"}:
+        return False
+    if not status:
+        return not str(raw.get("description") or "").strip()
+    return True
+
+
+def _split_provisional_killers(hard_killers: list[str]) -> tuple[list[str], list[str]]:
+    """Without a description, title-only negative evidence is not a rejection.
+
+    Stage 2: a missing keyword in a short provisional snippet only proves that
+    the description was not read.  Explicit facts (an explicitly non-IT role
+    family, an incompatible stack, a lead/head/architect title) still reject.
+    """
+    explicit = [killer for killer in hard_killers
+                if killer.startswith(_EXPLICIT_TITLE_EVIDENCE)]
+    soft = [killer for killer in hard_killers if killer not in explicit]
+    return explicit, [f"title_only:{killer}" for killer in soft]
+
+
 def normalize_vacancy(raw: dict[str, Any]) -> Candidate:
     vid = str(raw.get("id") or raw.get("vacancyId") or raw.get("vacancy_id") or "")
     name = str(raw.get("name") or raw.get("title") or raw.get("profession") or "")
@@ -91,12 +148,20 @@ def normalize_vacancy(raw: dict[str, Any]) -> Candidate:
     if isinstance(schedule, dict):
         schedule = schedule.get("id") or schedule.get("name") or ""
     formats: list[str] = []
-    for value in raw.get("work_format") or raw.get("workFormats") or []:
+    for value in raw.get("work_format") or raw.get("workFormats") or raw.get("work_formats") or []:
         if isinstance(value, dict):
             elements = value.get("workFormatsElement") or [value.get("id", "")]
             formats.extend(str(element).lower() for element in elements if element)
         elif value:
             formats.append(str(value).lower())
+    # Source vocabularies disagree on the on-site name (HH uses ``on_site``);
+    # canonicalize so the search filter can tell an explicit office from an
+    # unverified format instead of treating both as "not remote".
+    canonical = {"on_site": "office", "onsite": "office", "on-site": "office",
+                 "full_time": "", "full-time": "", "": ""}
+    formats = list(dict.fromkeys(
+        canonical.get(value, value) for value in formats if canonical.get(value, value)
+    ))
     is_remote = bool(raw.get("is_remote")) or str(schedule).lower() == "remote" or "remote" in formats
     url = raw.get("url") or raw.get("alternate_url")
     if not url and vid:
@@ -378,6 +443,20 @@ def score_vacancy(raw: dict[str, Any], profile: dict[str, Any]) -> Candidate:
         hard_killers.append("role:title_not_target")
     if role_terms and not any(matches(term, text) for term in role_terms):
         hard_killers.append("role:no_match")
+    # An explicit leadership title is a hard-block regardless of the preset:
+    # private campaign configs (including preset-based ones) may not carry a
+    # lead pattern, and the owner's rule is that Lead/Head/Architect is out.
+    if _LEAD_TITLE.search(candidate.name):
+        hard_killers.append("hard:lead_title")
+    if _description_incomplete(raw):
+        # Without the vacancy body, only an explicit fact may reject: a
+        # non-IT role family from the neutral dictionary, a lead title or an
+        # incompatible stack.  Missing keywords prove nothing yet.
+        outside_parentheticals = _PARENTHETICAL.sub(" ", candidate.name)
+        if _coarse_title_noise(outside_parentheticals, search_rules):
+            hard_killers.append("hard:non_it_title")
+        hard_killers, title_only = _split_provisional_killers(hard_killers)
+        soft_killers.extend(title_only)
     hot = [str(term) for term in rules["hot"] if matches(str(term), text)]
     high = [str(term) for term in rules["high"] if matches(str(term), text)]
     medium = [str(term) for term in rules["medium"] if matches(str(term), text)]
@@ -624,9 +703,12 @@ def evaluate_search_filter(raw: dict[str, Any], search: dict[str, Any]) -> Filte
     reasons: list[str] = []
     fields: list[str] = []
     if search.get("only_remote") and not candidate.is_remote:
-        if not candidate.work_format and not candidate.schedule:
-            return FilterDecision("unknown", ("remote:not_verified",), ("work_format", "schedule"))
-        return FilterDecision("reject", ("remote:not_matching",), ("work_format", "schedule"))
+        # Stage 2: only an explicit office format rejects.  A missing format, a
+        # hybrid schedule or a passing office mention is an unverified fact, so
+        # it goes to review instead of being discarded.
+        if "office" in candidate.work_format:
+            return FilterDecision("reject", ("remote:not_matching",), ("work_format", "schedule"))
+        return FilterDecision("unknown", ("remote:not_verified",), ("work_format", "schedule"))
     if search.get("only_remote"):
         reasons.append("remote:verified")
         fields.extend(("work_format", "schedule"))

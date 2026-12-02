@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig, search_groups, validate_search
+from .decision import education_requirement, english_requirement
 from .parser import ScanSegment, enrich_items, save_snapshot, stamp_first_seen
 from .scoring import (
     auto_apply_title_eligible,
@@ -144,10 +145,12 @@ def _review_problems(item: dict[str, Any], search: dict[str, Any]) -> list[str]:
         if required_years >= 4:
             problems.append("grade:seniority_check")
             break
-    if re.search(r"\b(english|английск\w*)\b.{0,100}\b(b2|c1|c2|advanced|fluent|upper[- ]intermediate)\b|"
-                 r"\b(b2|c1|c2|advanced|fluent)\b.{0,70}\b(english|английск\w*)\b", description, re.IGNORECASE):
+    requirement = english_requirement(description, title)
+    if requirement is not None and requirement.binding:
+        # Only a must-have level is a real requirement; "English will be a plus",
+        # a vague level or documentation-only English is not signalled at all.
         problems.append("language:english_requirement_check")
-    if re.search(r"высш\w+ образован|бакалавр|магистр|bachelor|master.s degree|university degree", description, re.IGNORECASE):
+    if education_requirement(description) is not None:
         problems.append("education:requirement_check")
     if search.get("only_remote") and item.get("is_remote") is not True:
         problems.append("geo:remote_not_verified")

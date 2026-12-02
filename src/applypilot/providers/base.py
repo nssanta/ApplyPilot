@@ -187,7 +187,11 @@ def parse_salary(value: Any, *, default_currency: str = "RUR") -> dict[str, Any]
         currency = "USD"
     elif re.search(r"€|eur\b|евро", low):
         currency = "EUR"
-    currency = currency or default_currency.upper()
+    elif re.search(r"\bkgs\b|\bсом\b", low):
+        currency = "KGS"
+    elif re.search(r"\bkzt\b|\bтг\b|тенге", low):
+        currency = "KZT"
+    explicit_currency = bool(currency)
 
     # Remove thousands separators only when they sit between digit groups.
     normalized = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?:\D|$))", "", text)
@@ -219,6 +223,12 @@ def parse_salary(value: Any, *, default_currency: str = "RUR") -> dict[str, Any]
         lower, upper = numbers[0], numbers[1]
         if lower > upper:
             lower, upper = upper, lower
+    if not explicit_currency:
+        # A bare small number is not a monthly ruble salary: it is more likely
+        # USD/EUR, a thousands shorthand or an hourly rate.  Defaulting to RUR
+        # here would invent a below-threshold fact and hard-reject a good role.
+        top = max((value for value in (lower, upper) if value is not None), default=None)
+        currency = "" if top is None or top < 15000 else default_currency.upper()
     gross: bool | None = None
     if re.search(r"\bnet\b|на руки|после вычета", low):
         gross = False
@@ -254,49 +264,157 @@ def _salary_from_json(value: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def remote_info(*values: Any) -> dict[str, Any]:
-    """Classifies remote eligibility, preserving conflicts instead of guessing.
+# Explicit remote work format: the text names the format itself.  This is the
+# strongest evidence tier and maps to ``remote_confidence="confirmed"``.
+_REMOTE_FORMAT = re.compile(
+    r"удал[её]нн?\w*\s+(?:формат|работ|график|режим|позици|ваканси|сотрудничеств)"
+    r"|удал[её]нк[аиуе]"
+    r"|(?:полностью|целиком)\s+удал[её]нн?\w*"
+    r"|(?:работа|работать|работаем|трудимся)\s+(?:полностью\s+)?удал[её]нно"
+    r"|(?:или|/|,|и)\s*удал[её]нн?(?:о|ый|ая|ые|ую|ой)\b"
+    r"|дистанционн\w*\s+(?:формат|работ|график)"
+    r"|(?<![-\w])(?:remote[-\s]?first|fully\s+remote|remote\s+(?:work|position|job))"
+    r"|work\s+from\s+home|home\s*office",
+    re.IGNORECASE,
+)
+# A card badge ("Удалённо", "Можно удалённо Москва") or a bare "remote" is
+# explicit but list-level evidence; it keeps the established ``listed`` tier.
+_REMOTE_STRONG = re.compile(
+    r"удал[её]нн?\w*"
+    r"|дистанционн\w*"
+    r"|(?<![-\w])remote(?![-\w])"
+    r"|home\s*office|work\s+from\s+home",
+    re.IGNORECASE,
+)
+_REMOTE_MENTION = re.compile(
+    r"(?<![\w])удал[её]нно(?![\w])"
+    r"|дистанционн\w*"
+    r"|(?<![-\w])remote(?![-\w])"
+    r"|home\s*office|work\s+from\s+home",
+    re.IGNORECASE,
+)
+# "без удалёнки", "удаленного формата и гибридного нет": a negation is an
+# explicit office fact, not an accidental remote mention.
+_REMOTE_NEGATED = re.compile(
+    r"(?:без|нет|не\s+предусмотрен\w*|не\s+рассматрива\w*|исключ\w*|отсутств\w*)\s+"
+    r"(?:полностью\s+|частично\s+)?(?:удал[её]н\w*|дистанцион\w*|гибрид\w*|remote)"
+    r"|удал[её]нн?\w*\s+(?:формат\w*\s+)?(?:и\s+гибридн?\w*\s+)?нет"
+    r"|гибридн?\w*\s+(?:формат\w*\s+)?нет"
+    r"|удал[её]нк\w*\s+нет|нет\s+удал[её]нк",
+    re.IGNORECASE,
+)
+_REMOTE_PARTIAL = re.compile(r"частично\s+(?:удал[её]нн?\w*|дистанцион\w*)", re.IGNORECASE)
+# "2 дня удаленно, 3 дня в офисе" is a hybrid schedule, not an office-only fact.
+_REMOTE_DAYS_SPLIT = re.compile(
+    r"\d\s*(?:дн\w*|день|дня)\s+(?:в\s+неделю\s+)?удал[её]нно",
+    re.IGNORECASE,
+)
+# "удалённый доступ", "удалённое подключение", "удалённый сервер" describe
+# infrastructure or support tooling, not the work format.  The phrases are
+# removed before classification so a sysadmin skill list never reads as remote.
+_REMOTE_INFRA_PHRASE = re.compile(
+    r"удал[её]нн?\w*\s+(?:доступ|подключен|рабоч\w*\s+мест|сервер|инфраструктур|"
+    r"терминал|сеанс|управлен|администрирован|устройств|компьютер|станци|принтер|"
+    r"сотрудник|команд)",
+    re.IGNORECASE,
+)
+# A hybrid work format, but not "гибридный поиск" or "hybrid-cloud" in a stack.
+_HYBRID_FORMAT = re.compile(
+    r"(?<![\w])гибрид(?![\w])"
+    r"|гибридн\w*\s+(?:формат|график|режим)"
+    r"|(?:формат|график)\s*(?:работы)?[^.;\n]{0,20}гибридн"
+    r"|(?<![-\w])hybrid(?![-\w])(?!\s+(?:cloud|model|search|approach|retrieval|index))"
+    r"|hybrid\s+(?:work|format|schedule)",
+    re.IGNORECASE,
+)
+# An explicit office-only statement.  A benefit mention ("питание в офисе",
+# "психотерапия в офисе") deliberately does not match these phrases.  "Полный
+# офис в бизнес-центре" describes the premises, so it is not a format fact.
+_OFFICE_ONLY = re.compile(
+    r"(?:только|строго|исключительно)\s+(?:в\s+|из\s+)?офис"
+    r"|офисн\w*\s+(?:формат|график|режим)"
+    r"|\bформат\w*\s*[:—–-]\s*(?:[^.;\n]{0,25}\s)?офис(?!\w)"
+    r"|(?:работа|работать|готовность\s+работать)\s+(?:в|из)\s+офис"
+    r"|график\s+работы[^.;\n]{0,25}\bофис(?!\w)"
+    r"|\bбез\s+(?:полностью\s+|частично\s+)?удал[её]н",
+    re.IGNORECASE,
+)
+_OFFICE_MENTION = re.compile(r"\bофис|\boffice\b|на\s+месте|on-?site", re.IGNORECASE)
+_REMOTE_INELIGIBLE = re.compile(
+    r"(?:кроме|за исключением|исключая|except|excluding)\s*(?:рф|росси|russia)|"
+    r"(?:рф|росси|russia).{0,40}(?:не рассматрива|кроме|except)|"
+    r"(?:только|only)\s*(?:ес|eu|европ|europe|сша|usa|великобритан|uk)\b",
+    re.IGNORECASE,
+)
 
-    A listing saying "remote except Russia" is explicitly ineligible for the
-    owner's Russia-based search.  Mixed office/remote listings remain visible,
-    but the conflict is recorded for review.
+
+def remote_info(*values: Any) -> dict[str, Any]:
+    """Classifies remote eligibility from an explicit format statement only.
+
+    Stage 2 rule: a vacancy is never moved out of remote review by an accidental
+    office mention.  "Уютный офис в центре, возможна удалёнка" is remote, while
+    a plain benefit line mentioning an office leaves the format unknown.  Only an
+    explicit office-only statement ("только офис", "без удалёнки", "работа в
+    офисе") produces ``work_format=["office"]``, which the search filter can
+    reject.  ``remote_confidence="listed"`` is the card-badge tier and
+    ``"confirmed"`` a named remote format in the vacancy text; both are explicit
+    evidence, unlike ``"unknown"``.  A listing saying "remote except Russia"
+    stays ineligible for the owner's Russia-based search.
     """
     text = clean_text(" ".join(str(value or "") for value in values))
     low = text.casefold()
     if not low:
         return {"is_remote": False, "remote_confidence": "unknown",
                 "remote_reason": "not_specified", "work_format": []}
-    ineligible = bool(re.search(
-        r"(?:кроме|за исключением|исключая|except|excluding)\s*(?:рф|росси|russia)|"
-        r"(?:рф|росси|russia).{0,40}(?:не рассматрива|кроме|except)|"
-        r"(?:только|only)\s*(?:ес|eu|европ|europe|сша|usa|великобритан|uk)\b",
-        low,
-    ))
-    remote = bool(re.search(r"удал[её]н|дистанцион|remote|home\s*office|work\s*from\s*home", low))
-    hybrid = "гибрид" in low or "hybrid" in low
-    office = bool(re.search(r"\bофис\b|\boffice\b|на месте|on-site|onsite", low))
-    formats: list[str] = []
-    if remote:
-        formats.append("remote")
-    if hybrid:
-        formats.append("hybrid")
-    if office:
-        formats.append("office")
+    low = _REMOTE_INFRA_PHRASE.sub(" ", low)
+    ineligible = bool(_REMOTE_INELIGIBLE.search(low))
+    negated = bool(_REMOTE_NEGATED.search(low))
+    # A split week ("2 дня удаленно, 3 дня в офисе") or "частично удалённо"
+    # states a hybrid schedule rather than a fully remote format.
+    partial = bool(_REMOTE_PARTIAL.search(low) or _REMOTE_DAYS_SPLIT.search(low))
+    named_format = bool(_REMOTE_FORMAT.search(low)) and not negated and not partial
+    strong = bool(_REMOTE_STRONG.search(low)) and not negated and not partial
+    mention = strong or bool(_REMOTE_MENTION.search(low))
+    hybrid = partial or bool(_HYBRID_FORMAT.search(low))
+    office_only = bool(_OFFICE_ONLY.search(low))
+    office = bool(_OFFICE_MENTION.search(low))
     if ineligible:
+        formats = (["remote"] if mention else []) + (["hybrid"] if hybrid else []) \
+            + (["office"] if office else [])
         return {"is_remote": False, "remote_confidence": "ineligible",
                 "remote_reason": "remote_except_russia", "work_format": formats}
-    if remote:
-        confidence = "listed_mixed" if office and not hybrid else "listed"
-        return {"is_remote": True, "remote_confidence": confidence,
+    if negated:
+        if strong:
+            return {"is_remote": False, "remote_confidence": "unknown",
+                    "remote_reason": "remote_conflict", "work_format": []}
+        return {"is_remote": False, "remote_confidence": "office",
+                "remote_reason": "office_only", "work_format": ["office"]}
+    if strong:
+        formats = ["remote"] + (["hybrid"] if hybrid else []) + (["office"] if office else [])
+        return {"is_remote": True,
+                "remote_confidence": "confirmed" if named_format else "listed",
                 "remote_reason": "listed", "work_format": formats}
+    # A hybrid schedule ("2-3 дня в офисе") is a real format statement but it
+    # does not confirm the owner's fully-remote format.  Stage 2 keeps it in
+    # review (``unknown`` -> ``remote:not_verified``) instead of rejecting it.
     if hybrid:
+        return {"is_remote": False, "remote_confidence": "unknown",
+                "remote_reason": "hybrid_only", "work_format": []}
+    if office_only:
         return {"is_remote": False, "remote_confidence": "office",
-                "remote_reason": "hybrid_only", "work_format": formats}
+                "remote_reason": "office_only", "work_format": ["office"]}
+    if mention:
+        formats = ["remote"] + (["hybrid"] if hybrid else []) + (["office"] if office else [])
+        return {"is_remote": True, "remote_confidence": "listed",
+                "remote_reason": "listed", "work_format": formats}
     if office:
-        return {"is_remote": False, "remote_confidence": "office",
-                "remote_reason": "office_only", "work_format": formats}
+        # The office is mentioned (benefits, team description, a distractor),
+        # but the work format itself was never stated: keep it unknown so the
+        # vacancy goes to review instead of being rejected as on-site.
+        return {"is_remote": False, "remote_confidence": "unknown",
+                "remote_reason": "office_mentioned_only", "work_format": []}
     return {"is_remote": False, "remote_confidence": "unknown",
-            "remote_reason": "not_specified", "work_format": formats}
+            "remote_reason": "not_specified", "work_format": []}
 
 
 def make_item(*, source: str, native_id: str, name: str, company: str, url: str,

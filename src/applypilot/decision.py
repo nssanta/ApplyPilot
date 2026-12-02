@@ -68,8 +68,291 @@ class Decision:
         }
 
 
+@dataclass(frozen=True)
+class EnglishRequirement:
+    """One English level mention that is tied to the word English/англ.
+
+    ``binding`` is true only for an explicit must-have wording or an exact level
+    label ("English B2+ required", "Свободный английский"); that is the only
+    shape allowed to hard-block a candidate whose level is lower.
+
+    ``preference`` marks a mention that is not a requirement for the vacancy at
+    all: an optional block ("Будет преимуществом ... Английский B2+"), a
+    documentation-reading task or a project-conditional level.
+    """
+
+    level: int
+    token: str
+    binding: bool = False
+    preference: bool = False
+
+
 def _text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").casefold()).strip()
+
+
+def _body_text(value: Any) -> str:
+    """Plain readable text with tags, zero-width fillers and line noise removed."""
+    text = re.sub(r"<[^>]+>", " ", str(value or ""))
+    text = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# A requirement lives in one sentence/markup item: a level number, a degree
+# mention and an optionality marker only count when they share that item.
+_CLAUSE_BOUNDARY = re.compile(r"[.!?;:•·\n]")
+
+_OPTIONALITY_MARKER = re.compile(
+    r"желательн\w*"
+    r"|предпочтительн\w*"
+    r"|будет\s+плюсом|плюсом\s+будет|является\s+плюсом"
+    r"|будет\s+преимуществом|преимуществом\s+будет|как\s+преимуществ"
+    r"|приветству\w*"
+    r"|не\s+обязательн\w*"
+    r"|nice[\s-]*to[\s-]*have"
+    r"|\bpreferred\b|\boptional\b|\bbeneficial\b"
+    r"|\b(?:is|are|will\s+be)\s+(?:a\s+)?(?:big\s+)?plus\b|\ba\s+plus\b",
+    re.IGNORECASE,
+)
+# How close an optionality marker must be to the degree it qualifies.  A
+# marker in the same sentence is not enough in Russian lists without
+# punctuation ("...конкурентными преимуществами Что нужно Высшее образование").
+_OPTIONAL_AFTER = 90
+_OPTIONAL_BEFORE = 18
+
+# A whole block can be optional: "Будет преимуществом ... Английский B2+ ...
+# Мы предлагаем".  The marker sits hundreds of characters before the mention, so
+# the local window above cannot see it.  These headings open such a block; the
+# first mandatory heading closes it.
+_OPTIONAL_SECTION_HEADING = re.compile(
+    r"будет\s+(?:большим\s+|явным\s+)?(?:преимуществом|плюсом)"
+    r"|преимуществом\s+будет|плюсом\s+будет"
+    r"|(?:^|[.;:•·|])\s*желательн\w*\s*[.:;]"
+    r"|(?:^|[.;:•·|])\s*nice[\s-]*to[\s-]*have\b"
+    r"|(?:^|[.;:•·|])\s*preferred\s*[.:;]"
+    r"|\bwill\s+be\s+(?:a\s+)?(?:big\s+)?plus\b"
+    r"|\b(?:is|are)\s+(?:a\s+)?(?:big\s+)?plus\b"
+    r"|(?:^|[.;:•·|])\s*plus\s*[.:;]"
+    r"|(?:^|[.;:•·|])\s*optional\s*[.:;]",
+    re.IGNORECASE,
+)
+_MANDATORY_SECTION_HEADING = re.compile(
+    r"\bтребовани\w*|\bобязанност\w*|\bуслови\w*|\bмы\s+предлагаем\b"
+    r"|\brequirements?\b|\bresponsibilities\b|\bqualifications?\b"
+    r"|\bwhat\s+you(?:'|’)?ll\s+do\b|\bwhat\s+we(?:'|’)?re\s+looking\s+for\b"
+    r"|\bчто\s+нужно\b|\bдля\s+нас\s+важно\b",
+    re.IGNORECASE,
+)
+
+
+def _is_optional(text: str, start: int, end: int) -> bool:
+    if _OPTIONALITY_MARKER.search(text[end:end + _OPTIONAL_AFTER]):
+        return True
+    return bool(_OPTIONALITY_MARKER.search(text[max(0, start - _OPTIONAL_BEFORE):start]))
+
+
+def _in_optional_section(text: str, position: int) -> bool:
+    """True when ``position`` sits in an optional-preference block.
+
+    The block starts after the last optionality heading before ``position`` and
+    ends at the next mandatory heading ("Требования", "Мы предлагаем", ...) or
+    the end of the text.
+    """
+    heading = None
+    for match in _OPTIONAL_SECTION_HEADING.finditer(text):
+        if match.start() >= position:
+            break
+        heading = match
+    if heading is None:
+        return False
+    closing = _MANDATORY_SECTION_HEADING.search(text, heading.end())
+    return closing is None or closing.start() >= position
+
+
+_EDUCATION_MENTION = re.compile(
+    r"высш\w*\s+образован\w*"
+    r"|бакалавр\w*"
+    r"|магистр\w*"
+    r"|bachelor(?:['’]?s)?(?:\s+degree)?"
+    r"|master(?:['’]?s)?\s+degree"
+    r"|university\s+degree",
+    re.IGNORECASE,
+)
+
+_ENGLISH_WORD = re.compile(r"english\w*|англ\w*", re.IGNORECASE)
+_ENGLISH_LEVEL = re.compile(
+    r"(?<![a-z])(b2|c1|c2)(?![a-z])"
+    r"|upper[\s-]*intermediate"
+    r"|advanced"
+    r"|fluent"
+    r"|свободн\w*"
+    r"|разговорн\w*"
+    r"|продвинут\w*",
+    re.IGNORECASE,
+)
+# Wording that turns a level mention into an explicit mandatory requirement.
+# "or above"/"at least" alone describe a range, not a must-have, so they are
+# deliberately absent: "Upper-Intermediate or above" stays a human review.
+_ENGLISH_BINDING = re.compile(
+    r"required|mandatory|требу\w*|обязательн\w*|обязателен|строго|не\s+ниже"
+    r"|(?:\bот|\bfrom)\s*(?:b2|c1|c2)\b|\bmust\b",
+    re.IGNORECASE,
+)
+# Level labels that are a requirement on their own.  "Advanced" and
+# "разговорный" are vague modifiers ("advanced English for business"), so they
+# need explicit must-have wording before they may block.  Upper-Intermediate and
+# B2 are also held back: they are the owner's own level band, so a bare mention
+# is REVIEW, not a hard block.
+_ENGLISH_EXPLICIT_LEVELS = ("c1", "c2", "fluent", "свободн", "продвинут")
+# "Reading documentation" is a task the candidate already performs, not a level.
+_ENGLISH_DOCS_ONLY = re.compile(
+    r"чтени\w*|чита\w*|документац\w*|documentation|reading|перевод|translate",
+    re.IGNORECASE,
+)
+# A level that depends on the project is not a fixed requirement for the role.
+_ENGLISH_CONDITIONAL = re.compile(
+    r"для\s+(?:европейских|американских|зарубежных|некоторых|отдельных)\w*\s+проект"
+    r"|for\s+(?:some|european|american|international)\s+projects?"
+    r"|если\s+проект|when\s+needed|по\s+проекту|в\s+зависимости\s+от\s+проект",
+    re.IGNORECASE,
+)
+# Only these words may sit between "English/англ" and its level token; anything
+# else means the level belongs to another skill in the same sentence.
+_ENGLISH_LINK = re.compile(
+    r"\b(?:at|on|the|level|levels|of|in|to|is|are|and|or|with|for|as|a|an|"
+    r"written|verbal|spoken|speaking|reading|reading\s+comprehension|"
+    r"communication|communicate|comprehension|proficiency|proficient|fluency|"
+    r"good|strong|excellent|fluent|advanced|upper|intermediate|minimum|"
+    r"required|require|requirements?|must|have|has|be|use|using|"
+    r"на|уровне|уровень|уровня|язык[а-я]*|от|до|и|или|с|со|не|ниже|выше|"
+    r"владени[а-я]*|владе[а-я]*|знани[а-я]*|общени[а-я]*|коммуникац[а-я]*|"
+    r"разговорн[а-я]*|свободн[а-я]*|техническ[а-я]*|достаточн[а-я]*|"
+    r"использ[а-я]*|для|в|по|также|это|будет|требуется|требуемый|"
+    r"обязательно|минимум|technical|технич\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _clause_bounds(text: str, start: int, end: int, radius: int) -> tuple[int, int]:
+    """Bounds of the sentence/item around a match, capped at ``radius`` chars."""
+    left = max(0, start - radius)
+    cuts = list(_CLAUSE_BOUNDARY.finditer(text[left:start]))
+    if cuts:
+        left += cuts[-1].end()
+    right = min(len(text), end + radius)
+    tail = _CLAUSE_BOUNDARY.search(text[end:right])
+    if tail:
+        right = end + tail.start()
+    return left, right
+
+
+def education_requirement(description: str) -> str | None:
+    """Return the degree-requirement clause, or ``None`` when it is optional/absent.
+
+    The owner's rule: a degree mention that shares its sentence/item with an
+    optionality marker ("желательно", "будет плюсом", "nice to have", ...) is a
+    preference, not a requirement, so it must not create a review problem at all.
+    """
+    text = _body_text(description)
+    for match in _EDUCATION_MENTION.finditer(text):
+        left, right = _clause_bounds(text, match.start(), match.end(), 120)
+        if _is_optional(text, match.start(), match.end()):
+            continue
+        if _in_optional_section(text, match.start()):
+            # A degree listed under "Будет преимуществом / Nice to have" is a
+            # preference for the whole block, not a requirement.
+            continue
+        return text[left:right]
+    return None
+
+
+def _english_level_rank(token: str) -> int:
+    value = re.sub(r"\s+", " ", token.casefold()).strip()
+    if value in {"upper-intermediate", "upper intermediate"}:
+        return 4
+    if value in {"advanced", "fluent"}:
+        return 4
+    if value.startswith(("свободн", "разговорн", "продвинут")):
+        return 4
+    return {"b2": 4, "c1": 5, "c2": 6}.get(value, 0)
+
+
+def _linked_span(text: str, start: int, end: int) -> str | None:
+    """Return the gap between two tokens, or ``None`` when they are unrelated.
+
+    Only filler/linking words may appear between "English" and its level; any
+    other noun or skill word means the level belongs to a different requirement
+    ("English ... Advanced expertise in Python").
+    """
+    gap = text[start:end]
+    words = re.findall(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё-]*", gap)
+    if all(_ENGLISH_LINK.fullmatch(word) for word in words):
+        return gap
+    return None
+
+
+def english_requirement(description: str, title: str = "") -> EnglishRequirement | None:
+    """Detect an English level only when it is tied to the word English/англ.
+
+    The mention and the level token must share a sentence/item and sit within
+    the +-80 character window around the English word.  A level that belongs to
+    another skill ("Advanced expertise in Python", "Linux advanced user") is
+    therefore never treated as an English requirement.
+    """
+    text = f"{_body_text(title)}\n{_body_text(description)}"
+    found: list[EnglishRequirement] = []
+    for anchor in _ENGLISH_WORD.finditer(text):
+        left, right = _clause_bounds(text, anchor.start(), anchor.end(), 80)
+        window = text[left:right]
+        if _OPTIONALITY_MARKER.search(window):
+            continue
+        # "Будет преимуществом ... Английский B2+": the whole block is a
+        # preference, not a requirement, even though the marker sits far from
+        # the level mention.
+        optional_section = _in_optional_section(text, anchor.start())
+        candidates: list[tuple[int, int, int, str, bool]] = []
+        for match in _ENGLISH_LEVEL.finditer(window):
+            token = re.sub(r"\s+", " ", match.group(0)).strip()
+            rank = _english_level_rank(token)
+            if not rank:
+                continue
+            start = left + match.start()
+            end = left + match.end()
+            gap = (_linked_span(text, anchor.end(), start) if start >= anchor.end()
+                   else _linked_span(text, end, anchor.start()))
+            if gap is None:
+                continue
+            exact_label = re.sub(r"\s+", " ", token.casefold()).startswith(
+                _ENGLISH_EXPLICIT_LEVELS
+            )
+            candidates.append((abs(start - anchor.start()), start, rank, token, exact_label))
+        if not candidates:
+            continue
+        _, start, rank, token, _ = min(candidates)
+        # A linked C1/C2/Fluent/свободный mention binds on its own even when the
+        # nearest token is another label ("Fluent ... English (B2+ level)").
+        explicit_label = any(candidate[4] for candidate in candidates)
+        # The must-have wording may follow the level in the same item
+        # ("Разговорный английский обязателен"), so look at the whole clause.
+        level_left, level_right = _clause_bounds(text, start, start + len(token), 80)
+        clause = text[level_left:level_right]
+        binding = bool(_ENGLISH_BINDING.search(clause))
+        # "for reading documentation" describes a task and a project-conditional
+        # level applies only to some projects; neither is a must-have for this
+        # role unless the text says so explicitly.
+        soft = bool(_ENGLISH_DOCS_ONLY.search(clause)) or bool(
+            _ENGLISH_CONDITIONAL.search(clause)
+        )
+        found.append(EnglishRequirement(
+            level=rank, token=token,
+            binding=(binding or explicit_label) and not soft and not optional_section,
+            preference=optional_section,
+        ))
+    if not found:
+        return None
+    # An explicit mandatory mention outranks a vague one, and both outrank a
+    # preference-block mention, for the same vacancy.
+    return max(found, key=lambda item: (item.binding, not item.preference, item.level))
 
 
 def _contains(term: Any, text: str) -> bool:
@@ -96,22 +379,6 @@ def _english_rank(value: Any) -> int:
     if not match:
         return 0
     return {"a1": 1, "a2": 2, "b1": 3, "b2": 4, "c1": 5, "c2": 6}[match.group(1)]
-
-
-def _required_english(description: str, title: str) -> tuple[int, str]:
-    text = f"{_text(title)} {_text(description)}"
-    match = re.search(
-        r"(?<![a-z])(a1|a2|b1|b2|c1|c2)(?![a-z])|"
-        r"(upper[- ]intermediate|advanced|fluent|свободн\w*|продвинут\w*)",
-        text,
-    )
-    if not match:
-        return 0, ""
-    token = (match.group(1) or match.group(2) or "").casefold()
-    if token in {"upper-intermediate", "upper intermediate", "advanced", "fluent",
-                 "свободный", "свободное", "свободно", "продвинутый"}:
-        return 4, token
-    return {"a1": 1, "a2": 2, "b1": 3, "b2": 4, "c1": 5, "c2": 6}.get(token, 0), token
 
 
 def _salary_floor(search: Mapping[str, Any] | None) -> int:
@@ -193,19 +460,37 @@ def resolve_problem(
             return "resolved", "active scan already observed the listing"
         return "review", "publication date is unknown"
     if code == "language:english_requirement_check":
-        required, token = _required_english(description, title)
+        requirement = english_requirement(description, title)
+        if requirement is None:
+            # No level tied to the word English: the signal was noise.
+            return "resolved", "no explicit English level requirement in the text"
+        if requirement.preference:
+            # "Будет преимуществом ... Английский B2+": optional, not a must-have.
+            return "resolved", "English is a preference in the listing, not a requirement"
         candidate = _english_rank(profile.get("english_level"))
-        if required and candidate:
-            if candidate >= required:
-                return "resolved", f"English {profile.get('english_level')} meets {token}"
-            return "block", f"English {profile.get('english_level')} is below required {token}"
+        if not requirement.binding:
+            # "English will be a plus", documentation reading or a vague level
+            # is not a must-have: a human may confirm it, never a hard reject.
+            return "review", (
+                f"English {requirement.token} is mentioned without a must-have wording"
+            )
+        if candidate and candidate >= requirement.level:
+            return "resolved", f"English {profile.get('english_level')} meets {requirement.token}"
+        if candidate:
+            return "block", (
+                f"English {profile.get('english_level')} is below required {requirement.token}"
+            )
         return "review", "English requirement needs an explicit owner decision"
     if code == "education:requirement_check":
         if profile.get("has_degree") is True or str(profile.get("education") or "").strip():
             return "resolved", "degree/education is present in the private profile"
-        if profile.get("has_degree") is False:
-            return "block", "vacancy requires a degree not present in the profile"
-        return "review", "degree requirement needs an explicit owner decision"
+        clause = education_requirement(description)
+        if clause is None:
+            # Degree is optional or absent: nothing to resolve.
+            return "resolved", "degree mention is a preference, not a requirement"
+        # Owner rule: a missing degree never hard-rejects on its own.  The
+        # vacancy may still be a strong fit, so a human checks it.
+        return "review", "vacancy mentions a degree; confirm the practical equivalent"
     if code == "stack:title_needs_review":
         skills = _profile_skills(profile)
         title_terms = [
@@ -219,7 +504,7 @@ def resolve_problem(
             return "resolved", "title stack is present in the private skills"
         return "block", "title stack is not confirmed in the private skills"
     if code == "geo:remote_not_verified":
-        if row.get("is_remote") is True or _contains("удал", _text(description)) or _contains("remote", _text(description)):
+        if _remote_is_explicit(row):
             return "resolved", "remote format is explicit on the listing"
         return "review", "remote format is not verified"
     if code == "grade:seniority_check":
@@ -256,6 +541,24 @@ def resolve_problem(
     return "review", "unclassified review problem"
 
 
+# "удалённый доступ", "удалённое подключение", "удалённый сервер" describe
+# infrastructure or support tooling, not the work format.
+_REMOTE_INFRA_PHRASE = re.compile(
+    r"удал[её]нн?\w*\s+(?:доступ\w*|подключен\w*|сервер\w*)",
+    re.IGNORECASE,
+)
+# "удалённая работа", "удалённо", "удалёнка"; "удаление" (deletion) stays out.
+_REMOTE_WORK_WORD = re.compile(r"удал[её]н(?:н|к)", re.IGNORECASE)
+
+
+def _remote_is_explicit(row: Mapping[str, Any]) -> bool:
+    """True when the listing itself states the remote format."""
+    if row.get("is_remote") is True:
+        return True
+    description = _REMOTE_INFRA_PHRASE.sub(" ", _text(row.get("description")))
+    return bool(_REMOTE_WORK_WORD.search(description)) or _contains("remote", description)
+
+
 def _minimum_experience(row: Mapping[str, Any]) -> float | None:
     structured = str(row.get("experience") or "").casefold()
     floor = {"noexperience": 0, "between1and3": 1, "between3and6": 3,
@@ -264,12 +567,17 @@ def _minimum_experience(row: Mapping[str, Any]) -> float | None:
     required = []
     pattern = r"(?<!\d)(\d+)(?:\s*[-–—]\s*\d+)?\s*\+?\s*(?:лет|года?|years?)"
     for match in re.finditer(pattern, description):
+        value = int(match.group(1))
+        # A calendar year ("с 2022 года", "января 2027 года") is a date, not a
+        # number of years of experience.
+        if value >= 1900:
+            continue
         context = description[max(0, match.start() - 80):match.end() + 35]
         if not re.search(r"опыт|стаж|experience", context):
             continue
         if re.search(r"желатель|будет плюсом|nice.to.have|preferred", context):
             continue
-        required.append(float(match.group(1)))
+        required.append(float(value))
     values = ([floor] if floor is not None else []) + required
     return max(values) if values else None
 
@@ -293,6 +601,10 @@ _OWNER_SOFT_FILTER_PREFIXES = (
     "role:title_not_target",
     "role:no_match",
 )
+# Filter reasons that only mean "a fact is unverified", never a mismatch.  A
+# row rejected solely for one of them is a REVIEW candidate, not a REJECT.
+_UNVERIFIED_FACT_REASONS = frozenset({"remote:not_verified"})
+
 _OWNER_HARD_FILTER_PREFIXES = (
     "geo:configured_exclusion",
     "description:configured_exclusion",
@@ -384,6 +696,10 @@ def _soft_unknown_reasons(
         allowed.discard("publication:time_not_verified")
     if _salary_can_overlap(row, search):
         allowed |= {"salary:open_range_below_target", "salary:open_range_accepted"}
+    if _remote_is_explicit(row):
+        # The listing itself proves the format, so the filter's "unknown" is
+        # already explained; it must not keep the row in review forever.
+        allowed.add("remote:not_verified")
     unknown = sorted(reason for reason in reasons if reason not in allowed and not reason.endswith(":matching"))
     return not unknown, unknown
 
@@ -490,14 +806,19 @@ def decide_row(
         # The scan window limits what search looks for, it does not close a
         # vacancy: age alone must not reject a listing that is still being
         # seen.  Any other reject reason keeps the ordinary reject path.
-        soft_ok, _unknown = _soft_unknown_reasons(
+        soft_ok, unknown_reasons = _soft_unknown_reasons(
             row, search=search, policy=merged_policy,
         )
-        if not soft_ok or (review_state != "APPROVED"
-                           and not _only_aged_out(row, merged_policy)):
+        # An unconfirmed remote format is a missing fact, not a rejection:
+        # it must surface as REVIEW so a human can check the listing.
+        if set(unknown_reasons) <= _UNVERIFIED_FACT_REASONS and unknown_reasons:
+            filter_status = "unknown"
+        elif not soft_ok or (review_state != "APPROVED"
+                             and not _only_aged_out(row, merged_policy)):
             return Decision("REJECT", "score_or_filter_reject",
                             "vacancy did not pass scoring/search rules")
-        filter_status = "unknown"
+        else:
+            filter_status = "unknown"
     description_status = str(row.get("description_status") or "")
     if description_status in {"missing", "provisional"} or not str(row.get("description") or "").strip():
         return Decision("REVIEW", "needs_description", "full description is missing")

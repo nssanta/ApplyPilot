@@ -22,7 +22,6 @@ def test_true_ai_developer_and_vibecoder_titles_reach_review():
         "Инженер по автоматизации AI-агентов",
         "Разработчик ИИ-решений",
         "ИИ-инженер",
-        "Ведущий AI-инженер / AI Tech Lead (Python, LLM, AI Agents)",
     ]
     for title in positive_titles:
         item = score_vacancy(
@@ -31,6 +30,15 @@ def test_true_ai_developer_and_vibecoder_titles_reach_review():
             profile,
         )
         assert item.decision == "pass", (title, item.hard_killers, item.reasons)
+    # Stage 2 (02.12): "Ведущий"/lead titles are a hard-block even when the
+    # stack is a perfect AI match.
+    lead = score_vacancy(
+        {"id": "fixture", "name": "Ведущий AI-инженер / AI Tech Lead (Python, LLM, AI Agents)",
+         "description": "Создавать и поддерживать LLM AI-агентов, Python FastAPI MCP, API-интеграции."},
+        profile,
+    )
+    assert lead.decision == "reject"
+    assert lead.hard_killers == ("hard:lead_title",)
     for title in ("Vibe Coding Mentor", "AI Recruiter", "AI Sales Manager", "QA Engineer LLM"):
         item = score_vacancy(
             {"id": "fixture", "name": title, "description": "AI LLM Python MCP"},
