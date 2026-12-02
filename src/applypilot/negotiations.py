@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,12 @@ from .storage import Store
 class SyncError(RuntimeError):
     """Read-only синхронизация статусов не смогла получить достоверный snapshot."""
 
+
+NEGOTIATIONS_URL = "https://hh.ru/applicant/negotiations"
+# HH's default view is ``filterInUse: active`` and hides archived responses.
+# ``active_and_archived`` returns both, so a complete sync sees every response.
+NEGOTIATIONS_FILTER = "active_and_archived"
+PAGE_PAUSE_SECONDS = 0.8
 
 STATUS_MAP = {
     "INVITATION": "invitation",
@@ -102,13 +110,18 @@ def sync_statuses(state_path: Path, store: Store, account: str = "default",
             client.cookies.set(cookie["name"], cookie["value"], domain=cookie.get("domain", ".hh.ru"),
                               path=cookie.get("path", "/"))
         rows: list[dict[str, Any]] = []
-        page = 0
-        page_rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         seen_pages: set[tuple[str, ...]] = set()
-        while max_pages is None or page < max_pages:
+        page_rows: list[dict[str, Any]] = []
+        expected_total = 0
+        pages_fetched = 0
+        has_next = True
+        pagination_stalled = False
+        page = 0
+        while max_pages is None or pages_fetched < max_pages:
             response = client.get(
-                "https://hh.ru/applicant/negotiations",
-                params={"page": page},
+                NEGOTIATIONS_URL,
+                params={"page": page, "filter": NEGOTIATIONS_FILTER},
                 timeout=timeout,
                 headers={
                     "User-Agent": real_user_agent(),
@@ -126,15 +139,43 @@ def sync_statuses(state_path: Path, store: Store, account: str = "default",
                     raise SyncError("CAPTCHA detected")
                 raise SyncError("HH-Lux-InitialState not found")
             page_rows = _parse_topics(state)
+            pages_fetched += 1
+            negotiations = state.get("applicantNegotiations")
+            negotiations = negotiations if isinstance(negotiations, Mapping) else {}
+            total = negotiations.get("total")
+            if isinstance(total, int) and total >= 0:
+                expected_total = total
+            elif isinstance(total, str) and total.isdigit():
+                expected_total = int(total)
+            paging = negotiations.get("paging")
+            if isinstance(paging, Mapping):
+                next_page = paging.get("next")
+                has_next = bool(
+                    isinstance(next_page, Mapping) and not next_page.get("disabled")
+                )
             page_ids = tuple(row["vacancy_id"] for row in page_rows)
             if page_ids and page_ids in seen_pages:
-                raise SyncError("repeated negotiation page; stopping without guessing pagination")
+                # HH ignored the page parameter: keep what we already read and
+                # stop instead of looping or guessing the remaining pages.
+                pagination_stalled = True
+                break
             seen_pages.add(page_ids)
-            rows.extend(page_rows)
+            for row in page_rows:
+                if row["vacancy_id"] not in seen_ids:
+                    seen_ids.add(row["vacancy_id"])
+                    rows.append(row)
             if not page_rows:
                 break
+            if isinstance(paging, Mapping) and not has_next:
+                break
             page += 1
-        truncated = bool(max_pages is not None and page >= max_pages and page_rows)
+            if max_pages is None or pages_fetched < max_pages:
+                time.sleep(PAGE_PAUSE_SECONDS + random.uniform(0, 0.4))
+        truncated = bool(
+            pagination_stalled
+            or (max_pages is not None and pages_fetched >= max_pages and page_rows and has_next)
+            or (expected_total and len(rows) < expected_total)
+        )
         snapshot_status = "truncated" if truncated else ("ok" if rows else "empty")
         store.replace_negotiation_statuses(
             rows,

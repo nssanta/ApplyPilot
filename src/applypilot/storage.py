@@ -253,6 +253,25 @@ def _near_duplicate_title(title: str) -> str:
     return re.sub(r"[^0-9a-zа-яё]+", " ", str(title).casefold()).strip()
 
 
+def normalize_company_role(value: str) -> str:
+    """Case- and punctuation-insensitive company/title form used for dedupe."""
+    cleaned = re.sub(r"[^0-9a-zа-яё]+", " ", str(value or "").casefold())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _within_days(value: str, days: int) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment >= datetime.now(UTC) - timedelta(days=days)
+
+
 def _description_shingles(description: str) -> set[tuple[str, ...]]:
     visible = unescape(re.sub(r"<[^>]+>", " ", str(description)))
     words = re.findall(r"[0-9a-zа-яё]+", visible.casefold())
@@ -285,6 +304,11 @@ def canonical_channel_key(value: str) -> str:
 TERMINAL_STATUSES = {"success", "already_applied"}
 MAX_UNKNOWN_RELEASES = 2
 BLOCKED_STATUSES = TERMINAL_STATUSES | {"unknown", "submitting"}
+# Защита от залповых дублей: одна компания не должна получать больше
+# нескольких откликов за окно, даже если вакансии и роли разные.
+COMPANY_DEDUP_WINDOW_DAYS = 30
+MAX_COMPANY_APPLICATIONS_30D = 2
+CONFIRMED_COMPANY_STATUSES = ("success", "already_applied", "submitting")
 # Explicit attempt transitions.  A numeric rank is deliberately not used:
 # ``submitting -> unknown`` is a valid outcome, while ``unknown -> success``
 # requires an evidence-backed reconciliation call.
@@ -453,6 +477,64 @@ def _legacy_status(value: str) -> str:
     if status.startswith("skipped_"):
         return "skipped"
     return LEGACY_STATUS_MAP.get(status, status)
+
+
+def _company_role_conflict(conn: sqlite3.Connection, account: str, item: dict[str, Any],
+                           max_per_company_30d: int) -> str:
+    """Blocks a second identical role and a burst of applications to one company.
+
+    Confirmed outcomes come from the attempt ledger and from HH negotiation
+    history, so an application that predates this database still counts.
+    In-flight ``submitting`` rows are included to close the sub-second race
+    between reserving two distinct vacancies of the same company.
+    """
+    company = str(item.get("company") or "").strip()
+    if not company or max_per_company_30d <= 0:
+        return ""
+    normalized_company = normalize_company_role(company)
+    if not normalized_company:
+        return ""
+    normalized_role = normalize_company_role(str(item.get("name") or item.get("title") or ""))
+    vacancy_id = str(item.get("id", ""))
+    cutoff_days = COMPANY_DEDUP_WINDOW_DAYS
+
+    records: dict[str, dict[str, str]] = {}
+
+    def merge(row: sqlite3.Row) -> None:
+        candidate_id = str(row["vacancy_id"])
+        record = records.setdefault(candidate_id, {"name": "", "company": "", "timestamp": ""})
+        record["name"] = record["name"] or str(row["name"])
+        record["company"] = record["company"] or str(row["company"])
+        record["timestamp"] = record["timestamp"] or str(row["updated_at"])
+
+    for row in conn.execute(
+        "SELECT vacancy_id,name,company,updated_at FROM attempts "
+        "WHERE account=? AND status IN (?,?,?)",
+        (account, *CONFIRMED_COMPANY_STATUSES),
+    ).fetchall():
+        merge(row)
+    for row in conn.execute(
+        "SELECT vacancy_id,name,company,updated_at FROM negotiation_statuses WHERE account=?",
+        (account,),
+    ).fetchall():
+        merge(row)
+
+    same_role = 0
+    in_window = 0
+    for candidate_id, record in records.items():
+        if candidate_id == vacancy_id:
+            continue
+        if normalize_company_role(record["company"]) != normalized_company:
+            continue
+        if normalized_role and normalize_company_role(record["name"]) == normalized_role:
+            same_role += 1
+        if _within_days(record["timestamp"], cutoff_days):
+            in_window += 1
+    if same_role:
+        return "duplicate_company_role"
+    if in_window >= max_per_company_30d:
+        return "company_30d_limit"
+    return ""
 
 
 class Store:
@@ -1058,7 +1140,8 @@ class Store:
                 )
 
     def reserve(self, item: dict[str, Any], run_id: str, per_run: int, per_day: int,
-                account: str = "default") -> tuple[bool, str]:
+                account: str = "default",
+                max_per_company_30d: int = MAX_COMPANY_APPLICATIONS_30D) -> tuple[bool, str]:
         """Атомарно выполняет dedupe и резервирует одну потенциальную отправку."""
         vacancy_id = str(item.get("id", ""))
         if not vacancy_id:
@@ -1078,6 +1161,15 @@ class Store:
                 )
             if existing and existing["status"] in BLOCKED_STATUSES:
                 return False, f"already handled ({existing['status']})"
+            negotiation = conn.execute(
+                "SELECT 1 FROM negotiation_statuses WHERE account=? AND vacancy_id=?",
+                (account, vacancy_id),
+            ).fetchone()
+            if negotiation:
+                return False, "already handled (HH negotiation history)"
+            conflict = _company_role_conflict(conn, account, item, max_per_company_30d)
+            if conflict:
+                return False, conflict
             day_prefix = datetime.now(UTC).date().isoformat()
             run_count = conn.execute(
                 """SELECT COUNT(DISTINCT vacancy_id) FROM events
