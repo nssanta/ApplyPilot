@@ -48,8 +48,9 @@ CLICKERS: dict[str, ClickerSpec] = {
         source="career.habr.com", label="Habr Career",
         login_url="https://career.habr.com/login",
         submit_verified=True, apply_status="verified_native_one_click",
-        selectors=(".create-vacancy-response__apply button[type='submit']",),
+        selectors=(".create-vacancy-response__apply button",),
         notes=("Native one-click verified with live Habr POST 200 and /responses receipt. "
+               "The live control is button type=button, not a submit input. "
                "Requires an authenticated account, explicit approval and CLI live opt-in; "
                "extra applicant forms and external ATS remain manual."),
     ),

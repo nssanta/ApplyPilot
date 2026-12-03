@@ -41,6 +41,33 @@ _GRADE_RE = re.compile(
     r"сеньор|лид)$",
     re.IGNORECASE,
 )
+ARCHIVE_MARKERS = (
+    "вакансия в архиве",
+    "перенес эту вакансию в архив",
+    "вакансия в архиве, на неё нельзя откликнуться",
+)
+
+
+def _is_archived_soup(soup: Any) -> bool:
+    if soup.select_one(".section-box.archived-section") is not None:
+        return True
+    node = soup.select_one(".no-content__title")
+    if node is not None:
+        text = clean_text(node.get_text(" ", strip=True)).casefold()
+        if any(marker in text for marker in ARCHIVE_MARKERS):
+            return True
+    return False
+
+
+def is_archived_html(html: str) -> bool:
+    """Detects Habr's archive page; script payloads never count as evidence."""
+    return _is_archived_soup(BeautifulSoup(html, "html.parser"))
+
+
+def _report_archived(filters: Mapping[str, Any], native_id: str) -> None:
+    sink = filters.get("archived_sink")
+    if isinstance(sink, list) and native_id:
+        sink.append(str(native_id))
 
 
 class _Budget:
@@ -752,6 +779,10 @@ class HabrProvider:
                 )
                 return
             target = str(detail.get("native_id") or "")
+            if detail.get("archived"):
+                _report_archived(filters, target)
+                collected.pop(target, None)
+                return
             if target in collected:
                 collected[target] = _merge_detail(collected[target], detail)
             elif direct:
@@ -784,6 +815,10 @@ class HabrProvider:
                 continue
             cached = cached_details.get(native_id) if isinstance(cached_details, Mapping) else None
             if isinstance(cached, Mapping) and str(cached.get("description") or "").strip():
+                if cached.get("archived"):
+                    _report_archived(filters, native_id)
+                    collected.pop(native_id, None)
+                    continue
                 collected[native_id] = _merge_detail(item, cached)
                 continue
             if not budget.take():
@@ -800,7 +835,10 @@ class HabrProvider:
                     failed += 1
                 continue
             detail = self.parse_detail(html, url=url, native_id=native_id)
-            if detail:
+            if detail.get("archived"):
+                _report_archived(filters, native_id)
+                collected.pop(native_id, None)
+            elif detail:
                 collected[native_id] = _merge_detail(item, detail)
             else:
                 failed += 1
@@ -842,6 +880,23 @@ class HabrProvider:
         self, html: str, *, url: str = "", native_id: str = ""
     ) -> dict[str, Any]:
         soup = BeautifulSoup(html, "html.parser")
+        native_id = clean_text(native_id)
+        if not native_id:
+            attr = soup.select_one("[data-vacancy-favorite-for]")
+            if attr is not None:
+                native_id = clean_text(attr.get("data-vacancy-favorite-for"))
+        if not native_id:
+            native_id = _habr_id(url) or _habr_id(_fixture_comment_url(html))
+        if not native_id:
+            return {}
+        if _is_archived_soup(soup):
+            # The archive page has no vacancy header or title heading; parsing
+            # its og:title produced a truncated name and a bogus company.
+            return {
+                "id": native_id, "native_id": native_id,
+                "url": _habr_url(native_id, url), "name": "",
+                "archived": True, "source_status": "archived",
+            }
         title_node = soup.select_one("h1.page-title__title") or soup.select_one("h1")
         name = clean_text(title_node.get_text(" ", strip=True)) if title_node else ""
         if not name:
@@ -853,15 +908,6 @@ class HabrProvider:
                     r"\s+[—–-]\s+", clean_text(meta.get("content")), maxsplit=1,
                 )[0].strip()
         if not name:
-            return {}
-        native_id = clean_text(native_id)
-        if not native_id:
-            attr = soup.select_one("[data-vacancy-favorite-for]")
-            if attr is not None:
-                native_id = clean_text(attr.get("data-vacancy-favorite-for"))
-        if not native_id:
-            native_id = _habr_id(url) or _habr_id(_fixture_comment_url(html))
-        if not native_id:
             return {}
         salary = _parse_salary_text(soup.select_one(".vacancy-header__salary"))
         desc_node = (
@@ -962,6 +1008,7 @@ class HabrProvider:
             "query_sources",
             "list_page",
             "remote_evidence",
+            "archived",
             "respond_button",
             "detail_page",
             "apply_status",

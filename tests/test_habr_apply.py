@@ -36,7 +36,7 @@ class StubLocator:
         return 0
 
     def locator(self, selector: str) -> StubLocator:
-        if self.kind == "submit_section" and selector == "button[type='submit']":
+        if self.kind == "submit_section" and selector in {"button", "button[type='submit']"}:
             return StubLocator(self.page, "submit")
         return StubLocator(self.page, "missing")
 

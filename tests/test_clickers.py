@@ -20,7 +20,7 @@ def test_registry_exposes_guarded_habr_and_getmatch_verified_channels() -> None:
     assert habr["submit_verified"] is True
     assert habr["apply_status"] == "verified_native_one_click"
     assert habr["selectors"] == [
-        ".create-vacancy-response__apply button[type='submit']",
+        ".create-vacancy-response__apply button",
     ]
     assert specs["getmatch.ru"]["submit_verified"] is True
     assert specs["getmatch.ru"]["apply_status"] == "verified_telegram_callback"

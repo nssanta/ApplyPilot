@@ -32,6 +32,35 @@ LIVE_STATUS_MAP = {
     "needs_live_validation": "skipped",
     "skipped": "skipped",
 }
+ARCHIVED_NOTE_MARKERS = (
+    "vacancy is archived",
+    "archived on the site",
+    "архивная вакансия",
+    "вакансия в архиве",
+)
+
+
+def _is_archived_note(text: str) -> bool:
+    value = str(text or "").casefold()
+    return any(marker in value for marker in ARCHIVED_NOTE_MARKERS)
+
+
+def _close_archived_row(
+    store: Store, account: str, source: str, vacancy_id: str, track: str, note: str,
+) -> None:
+    """A source-confirmed archive leaves every send/review queue permanently."""
+    try:
+        store.mark_source_archived(
+            account, source, [vacancy_id], f"{source}: vacancy is archived on the site",
+        )
+    except (ValueError, OSError):
+        pass
+    try:
+        store.set_review_state(
+            account, source, vacancy_id, "SKIP", reason=note[:240], track=track,
+        )
+    except (ValueError, OSError):
+        pass
 
 
 @dataclass(frozen=True)
@@ -250,7 +279,10 @@ def dispatch_apply(
         if driver is None:
             preflight_results[index] = {
                 **row, "action": "skipped", "status": "needs_live_validation",
-                "reason": "no verified driver for this source",
+                "reason": (
+                    f"driver unavailable: {source} needs an authorized provider "
+                    "session and an enabled driver"
+                ),
             }
             continue
         try:
@@ -274,6 +306,12 @@ def dispatch_apply(
             }:
                 preflight_paused.add(source)
             reason = preflight.note or preflight.evidence or "preflight blocked"
+            if _is_archived_note(reason):
+                _close_archived_row(
+                    store, str(row.get("account") or account), source,
+                    str(row.get("id") or ""), track,
+                    f"{source} live preflight: vacancy is archived",
+                )
             persistent_blocker = any(marker in reason.casefold() for marker in (
                 "external_ats", "external ats", "внешн",
                 "unsupported form", "form field requires",
@@ -404,13 +442,13 @@ def dispatch_apply(
             paused_sources.add(source)
             outcome = ApplyOutcome("unknown", "outcome persistence failed; reconcile submitting attempt")
             ledger_status = "submitting"
-        if (recorded and source == "getmatch.ru" and outcome.status == "needs_manual"
-                and "vacancy is archived" in str(outcome.note).casefold()):
+        if (recorded and outcome.status == "needs_manual"
+                and _is_archived_note(f"{outcome.note} {outcome.evidence}")):
             # This is a verified permanent listing state, not a form needing
             # the owner's input. Leave it out of future automatic batches.
-            store.set_review_state(
-                source_account, source, vacancy_id, "SKIP",
-                reason="Getmatch live preflight: vacancy is archived", track=track,
+            _close_archived_row(
+                store, source_account, source, vacancy_id, track,
+                f"{source} live driver: vacancy is archived",
             )
         live_results[index] = {
             **row, "action": "applied" if outcome.status == "success" else "attempted",

@@ -25,6 +25,39 @@ from .dispatch import ApplyOutcome
 HABR_HOST = "career.habr.com"
 HABR_HISTORY = "https://career.habr.com/responses"
 RESPONSE_PATTERN = re.compile(r"^/vacancies/([0-9]+)/?$")
+ARCHIVE_MARKERS = (
+    "вакансия в архиве",
+    "перенес эту вакансию в архив",
+    "вакансия в архиве, на неё нельзя откликнуться",
+)
+
+
+def _archived_page(page: Any, body: str) -> bool:
+    """True when Habr rendered its archive page instead of a live vacancy.
+
+    The archive page replaces the vacancy header with a dedicated section.  The
+    section selector is authoritative; the visible-text fallback covers saved
+    fixtures that omit the surrounding layout.
+    """
+    try:
+        if page.locator(".section-box.archived-section").count() > 0:
+            return True
+    except Exception:  # noqa: BLE001, S110 - a stub/locator failure falls back to text
+        pass
+    content = str(body or "").casefold()
+    return any(marker in content for marker in ARCHIVE_MARKERS)
+
+
+def _response_button(section: Any) -> Any:
+    """The live one-click control is ``button type="button"``, not a submit.
+
+    Habr's Vue response widget renders a plain button and performs the POST from
+    its click handler, so requiring ``button[type=submit]`` missed every live
+    vacancy.  Accept any visible/enabled button labelled "Откликнуться".
+    """
+    return section.locator("button").filter(
+        has_text=re.compile(r"Откликнуться", re.IGNORECASE)
+    )
 
 
 def _letter_required(row: Mapping[str, Any], required: bool = False) -> bool:
@@ -95,6 +128,8 @@ def inspect_habr_page(
         if urlparse(str(page.url)).path != f"/vacancies/{vacancy_id}":
             return {**result, "status": "redirect"}
         body = page.locator("body").inner_text(timeout=7000)
+        if _archived_page(page, body):
+            return {**result, "status": "archived", "archived": True}
         if "отклик отправлен" in body.casefold():
             return {**result, "status": "already_applied_on_site"}
         expected_title = str(row.get("name") or "").strip()
@@ -108,9 +143,7 @@ def inspect_habr_page(
         section = page.locator(".create-vacancy-response__apply")
         native = False
         if section.count() == 1:
-            buttons = section.locator("button[type='submit']").filter(
-                has_text=re.compile(r"Откликнуться", re.IGNORECASE)
-            )
+            buttons = _response_button(section)
             native = (buttons.count() == 1 and buttons.first.is_visible()
                       and buttons.first.is_enabled())
         form = page.locator(".create-vacancy-response")
@@ -201,6 +234,8 @@ def apply_habr_page(
             return ApplyOutcome("needs_manual", "Habr vacancy redirected to another page")
 
         visible_body = page.locator("body").inner_text(timeout=7000)
+        if _archived_page(page, visible_body):
+            return ApplyOutcome("needs_manual", "Habr vacancy is archived; no submit attempted")
         expected_title = str(row.get("name") or "").strip()
         if not expected_title or expected_title.casefold() not in visible_body.casefold():
             return ApplyOutcome("needs_manual", "vacancy title cannot be verified on live Habr page")
@@ -211,7 +246,7 @@ def apply_habr_page(
             return ApplyOutcome("needs_manual", "remote eligibility is not verified in vacancy header")
 
         section = page.locator(".create-vacancy-response__apply")
-        submit = section.locator("button[type='submit']").filter(has_text=re.compile(r"Откликнуться", re.IGNORECASE))
+        submit = _response_button(section)
         if "отклик отправлен" in visible_body.casefold():
             return ApplyOutcome("already_applied", "Habr vacancy page already shows an application")
         if (section.count() != 1 or submit.count() != 1
@@ -344,11 +379,14 @@ class HabrPageDriver:
             close = getattr(page, "close", None)
             if callable(close):
                 close()
-        if inspection.get("status") != "native_ready_for_approval":
+        status = str(inspection.get("status") or "unknown")
+        if status == "archived":
             return ApplyOutcome(
                 "needs_manual",
-                f"Habr source preflight: {inspection.get('status') or 'unknown'!s}",
+                "Habr source preflight: vacancy is archived on the site",
             )
+        if status != "native_ready_for_approval":
+            return ApplyOutcome("needs_manual", f"Habr source preflight: {status}")
         return ApplyOutcome("ready")
 
     def apply(self, row: Mapping[str, Any]) -> ApplyOutcome:

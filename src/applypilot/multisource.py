@@ -1469,7 +1469,28 @@ def refresh_queue(config: AppConfig, track: str, profile: dict[str, Any],
                         "fetch_retries": 2,
                         "retry_delay": 2.0,
                     })
-                    if fresh and fresh.get("description"):
+                    if fresh and fresh.get("archived"):
+                        # A live detail page that now renders the archive banner
+                        # must leave READY_TO_APPLY instead of being refreshed
+                        # as if it were still accepting responses. A dry run
+                        # reports the flag but never writes.
+                        if persist:
+                            store.mark_source_archived(
+                                account, source, [row["id"]],
+                                f"{source}: vacancy is archived on the site",
+                            )
+                            try:
+                                store.set_review_state(
+                                    account, source, row["id"], "SKIP",
+                                    reason=f"{source} live inspection: vacancy is archived",
+                                    track=track,
+                                )
+                            except ValueError:
+                                pass
+                        updates[row["id"]] = {
+                            **row, "archived": True, "source_status": "archived",
+                        }
+                    elif fresh and fresh.get("description"):
                         updates[row["id"]] = {**row, **fresh, "description_status": "ok"}
                     else:
                         errors.append(f"{row['id']}: description unavailable")
@@ -1477,7 +1498,8 @@ def refresh_queue(config: AppConfig, track: str, profile: dict[str, Any],
                     errors.append(f"{row['id']}: {type(exc).__name__}")
         for row in selected:
             fresh = updates.get(row["id"], row)
-            if fresh.get("description") and fresh.get("description_status") == "ok":
+            if (fresh.get("archived")
+                    or (fresh.get("description") and fresh.get("description_status") == "ok")):
                 fresh["description_retry_after"] = ""
                 fresh["enrichment_error"] = ""
             else:

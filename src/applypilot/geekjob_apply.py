@@ -21,6 +21,29 @@ SOURCE = "geekjob.ru"
 ACCOUNT_HOSTS = {"geekjob.ru", "my.geekjob.ru"}
 HISTORY_URL = "https://my.geekjob.ru/responses"
 ID_PATTERN = re.compile(r"^/vacancy/([0-9a-fA-F]{24})/?$")
+ARCHIVE_MARKERS = (
+    "архивная вакансия",
+    "перемещена в архив",
+    "больше не принимает отклики",
+)
+
+
+def _archived_article(article: Any) -> bool:
+    """True when GeekJob rendered its archive warning inside the vacancy card."""
+    try:
+        warning = article.locator(".ui.warning.message")
+        if warning.count() and any(
+            "архив" in warning.nth(index).inner_text(timeout=2000).casefold()
+            for index in range(min(warning.count(), 5))
+        ):
+            return True
+    except Exception:  # noqa: BLE001, S110 - a stub/locator failure falls back to text
+        pass
+    try:
+        text = article.inner_text(timeout=4000).casefold()
+    except Exception:  # noqa: BLE001 - unreadable card cannot be classified as live
+        return False
+    return any(marker in text for marker in ARCHIVE_MARKERS)
 
 def vacancy_id(url: str) -> str:
     parsed = urlparse(str(url or ""))
@@ -57,11 +80,13 @@ def _load_form(page: Any, row: Mapping[str, Any], timeout_ms: int) -> dict[str, 
         page.wait_for_selector("article.vacancy h1", state="visible", timeout=8000)
     except Exception:  # noqa: BLE001 - unsupported page cannot be submitted
         return {"status": "vacancy_details_missing"}
+    article = page.locator("article.vacancy")
+    if _archived_article(article):
+        return {"status": "archived", "archived": True}
     title = page.locator("article.vacancy h1").first.inner_text(timeout=3500).strip()
     expected = str(row.get("name") or "").strip()
     if not expected or expected.casefold() != title.casefold():
         return {"status": "title_mismatch", "title": title[:110]}
-    article = page.locator("article.vacancy")
     header = article.locator(".jobinfo").first
     if header.count() != 1:
         return {"status": "no_jobinfo"}
@@ -140,6 +165,10 @@ def apply_geekjob_page(page: Any, row: Mapping[str, Any], letter: str, *,
         if _history_contains(page, vid, timeout_ms):
             return ApplyOutcome("already_applied", "exact GeekJob vacancy already in applicant history")
         form_info = _load_form(page, row, timeout_ms)
+        if form_info.get("status") == "archived":
+            return ApplyOutcome(
+                "needs_manual", "GeekJob vacancy is archived; no submit attempted",
+            )
         if form_info.get("status") != "native_form":
             return ApplyOutcome("needs_manual", "GeekJob " + str(form_info.get("status")))
         form = page.locator("form").filter(has=page.locator("#respond-text"))

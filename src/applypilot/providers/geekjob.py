@@ -36,6 +36,28 @@ _LOGIN = "https://geekjob.ru/login"
 _USER_AGENT = "ApplyPilot/0.1 (read-only source discovery)"
 _MAX_PAGES = 50
 _MAX_DETAILS = 500
+ARCHIVE_MARKERS = (
+    "архивная вакансия",
+    "перемещена в архив",
+    "больше не принимает отклики",
+)
+
+
+def _is_archived_soup(article: Any) -> bool:
+    """Detects GeekJob's archive warning inside a rendered vacancy article."""
+    warning = article.select_one(".ui.warning.message")
+    if warning is not None:
+        text = clean_text(warning.get_text(" ", strip=True)).casefold()
+        if "архив" in text:
+            return True
+    text = clean_text(article.get_text(" ", strip=True)).casefold()
+    return any(marker in text for marker in ARCHIVE_MARKERS)
+
+
+def _report_archived(filters: Mapping[str, Any], native_id: str) -> None:
+    sink = filters.get("archived_sink")
+    if isinstance(sink, list) and native_id:
+        sink.append(str(native_id))
 
 
 class _Budget:
@@ -719,6 +741,10 @@ class GeekJobProvider:
                 )
                 return
             target = str(detail.get("native_id") or "")
+            if detail.get("archived"):
+                _report_archived(filters, target)
+                collected.pop(target, None)
+                return
             self.description_cache[target] = detail
             if target in collected:
                 collected[target] = _merge_detail(collected[target], detail)
@@ -756,6 +782,10 @@ class GeekJobProvider:
                 if isinstance(value, Mapping) and str(value.get("description") or "").strip():
                     cached = dict(value)
             if cached is not None:
+                if cached.get("archived"):
+                    _report_archived(filters, native_id)
+                    collected.pop(native_id, None)
+                    continue
                 collected[native_id] = _merge_detail(item, cached)
                 continue
             if not budget.take():
@@ -772,7 +802,10 @@ class GeekJobProvider:
                     failed += 1
                 continue
             detail = self.parse_detail(html, url=url, native_id=native_id)
-            if detail:
+            if detail.get("archived"):
+                _report_archived(filters, native_id)
+                collected.pop(native_id, None)
+            elif detail:
                 self.description_cache[native_id] = detail
                 collected[native_id] = _merge_detail(item, detail)
             else:
@@ -829,6 +862,7 @@ class GeekJobProvider:
             native_id = _geekjob_id(url) or _geekjob_id(_fixture_comment_url(html))
         if not native_id:
             return {}
+        archived = _is_archived_soup(article)
         salary = _parse_salary_text(article.select_one(".jobinfo .salary"))
         desc_node = article.select_one("div.description")
         description = (
@@ -875,7 +909,11 @@ class GeekJobProvider:
                 "published": published,
                 "published_display": published_display,
                 "skills": skills,
-                "respond_button": article.select_one("a.respondbtn") is not None,
+                "archived": archived,
+                "source_status": "archived" if archived else "ok",
+                "respond_button": (
+                    not archived and article.select_one("a.respondbtn") is not None
+                ),
                 "detail_page": True,
                 "apply_status": "needs_live_validation",
             }
@@ -925,6 +963,7 @@ class GeekJobProvider:
             "query_sources",
             "list_page",
             "remote_evidence",
+            "archived",
             "respond_button",
             "detail_page",
             "published_display",
