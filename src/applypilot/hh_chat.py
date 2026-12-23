@@ -86,6 +86,48 @@ def frame_thread(url: str) -> str | None:
     return match.group(1)
 
 
+def _page_of(surface):
+    return getattr(surface, "page", surface)
+
+
+def _surface_thread(surface) -> str | None:
+    """Return the active chat thread ID from either the iframe URL or inline chatik DOM."""
+    thread_id = frame_thread(str(getattr(surface, "url", "")))
+    if thread_id:
+        return thread_id
+    opened = surface.locator('[data-qa^="chatik-opened-chat-"]')
+    if opened.count() != 1:
+        return None
+    qa = opened.first.get_attribute("data-qa") or ""
+    match = re.fullmatch(r"chatik-opened-chat-([0-9]{1,20})", qa)
+    return match.group(1) if match else None
+
+
+def _wait_for_thread(surface, thread_id: str) -> None:
+    if frame_thread(str(getattr(surface, "url", ""))):
+        surface.wait_for_url(lambda url: frame_thread(str(url)) == thread_id)
+    else:
+        surface.locator(f'[data-qa="chatik-opened-chat-{thread_id}"]').wait_for(
+            state="visible"
+        )
+
+
+def _wait_for_chat_surface(page, timeout: float = 10.0):
+    """Wait for either the legacy chatik iframe or the inline chatik widget on page."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frames = [frame for frame in page.frames if frame_thread(frame.url)]
+        if len(frames) == 1:
+            return frames[0]
+        opened = page.locator('[data-qa^="chatik-opened-chat-"]')
+        if opened.count() == 1:
+            qa = opened.first.get_attribute("data-qa") or ""
+            if re.fullmatch(r"chatik-opened-chat-([0-9]{1,20})", qa):
+                return page
+        page.wait_for_timeout(100)
+    raise ChatUnavailable("Verified HH chat iframe unavailable")
+
+
 def vacancy_from_url(url: str) -> str:
     parsed = urlparse(url)
     match = re.fullmatch(r"/vacancy/([0-9]{1,20})", parsed.path.rstrip("/"))
@@ -161,32 +203,26 @@ def open_thread(page, vacancy_id: str | None = None, thread_id: str | None = Non
     if selected is None:
         raise ChatUnavailable("Vacancy not on current authenticated applications page")
     selected.locator('[data-qa="open_chat"]').click()
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        frames = [frame for frame in page.frames if frame_thread(frame.url)]
-        if len(frames) == 1:
-            frame = frames[0]
-            if thread_id is not None and frame_thread(frame.url) != thread_id:
-                frame.locator('[data-qa="chatik-back-to-chats-button"]').click()
-                walk_chat_links(frame, 100, target=thread_id)
-                anchor = frame.locator(f'[data-qa="chatik-open-chat-{thread_id}"]')
-                if not anchor.count():
-                    raise ChatUnavailable("Thread not found in bounded virtual chat list")
-                href = anchor.get_attribute("href") or ""
-                if frame_thread("https://chatik.hh.ru" + href) != thread_id:
-                    raise ChatUnavailable("Thread link not verified")
-                anchor.click()
-                frame.wait_for_url(lambda url: frame_thread(str(url)) == thread_id)
-            if thread_id is not None and frame_thread(frame.url) != thread_id:
-                raise ChatUnavailable("Requested chat navigation not confirmed")
-            frame.locator('[data-qa="chatik-header-vacancy-link"]').wait_for(state="visible")
-            return frame
-        page.wait_for_timeout(100)
-    raise ChatUnavailable("Verified HH chat iframe unavailable")
+    frame = _wait_for_chat_surface(page)
+    if thread_id is not None and _surface_thread(frame) != thread_id:
+        frame.locator('[data-qa="chatik-back-to-chats-button"]').click()
+        walk_chat_links(frame, 100, target=thread_id)
+        anchor = frame.locator(f'[data-qa="chatik-open-chat-{thread_id}"]')
+        if not anchor.count():
+            raise ChatUnavailable("Thread not found in bounded virtual chat list")
+        href = anchor.get_attribute("href") or ""
+        if frame_thread("https://chatik.hh.ru" + href) != thread_id:
+            raise ChatUnavailable("Thread link not verified")
+        anchor.click()
+        _wait_for_thread(frame, thread_id)
+    if thread_id is not None and _surface_thread(frame) != thread_id:
+        raise ChatUnavailable("Requested chat navigation not confirmed")
+    frame.locator('[data-qa="chatik-header-vacancy-link"]').wait_for(state="visible")
+    return frame
 
 
 def read_frame(frame) -> dict:
-    thread_id = frame_thread(frame.url)
+    thread_id = _surface_thread(frame)
     if not thread_id:
         raise ChatUnavailable("Unexpected chat origin")
     header = frame.locator('[data-qa="participant-info-title"]').first
@@ -235,7 +271,7 @@ def read_stable(frame) -> dict:
     frame.locator('[data-qa^="chatik-chat-message-"]').first.wait_for(state="visible")
     previous = read_frame(frame)
     for _ in range(5):
-        frame.page.wait_for_timeout(200)
+        _page_of(frame).wait_for_timeout(200)
         current = read_frame(frame)
         if current == previous:
             return current
@@ -325,29 +361,22 @@ def walk_chat_links(frame, limit: int, target: str | None = None) -> list[dict]:
                 return false;
             }"""
         )
-        frame.page.wait_for_timeout(600)
+        _page_of(frame).wait_for_timeout(600)
         if not moved and no_progress >= 2:
             break
     return list(collected.values())[:limit]
 
 
 def open_first_thread(page):
-    # Select only a real existing application row, then obtain its observed chat iframe.
+    # Select only a real existing application row, then obtain its observed chat surface.
     _verify_application_page(page)
     buttons = page.locator('[data-qa="negotiations-item"] [data-qa="open_chat"]')
     if not buttons.count():
         raise ChatUnavailable("No application chat controls available")
     buttons.first.click()
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        frames = [frame for frame in page.frames if frame_thread(frame.url)]
-        if len(frames) == 1:
-            frames[0].locator('[data-qa="chatik-header-vacancy-link"]').wait_for(
-                state="visible"
-            )
-            return frames[0]
-        page.wait_for_timeout(100)
-    raise ChatUnavailable("Verified HH chat iframe unavailable")
+    frame = _wait_for_chat_surface(page)
+    frame.locator('[data-qa="chatik-header-vacancy-link"]').wait_for(state="visible")
+    return frame
 
 
 def send_chat(config, journal, account: str, thread_id: str, vacancy_id: str,
@@ -522,7 +551,7 @@ def triage_chats(config, limit: int = 30) -> dict:
                 if not anchor.count():
                     raise ChatUnavailable("thread is not in the loaded chat list")
                 anchor.click()
-                frame.wait_for_url(lambda url, tid=thread_id: frame_thread(str(url)) == tid)
+                _wait_for_thread(frame, thread_id)
                 data = read_stable(frame)
                 rows.append({
                     **chat, "vacancy_id": data.get("vacancy_id"), "company": data.get("company"),

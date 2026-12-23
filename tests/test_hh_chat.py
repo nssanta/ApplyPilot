@@ -420,3 +420,47 @@ def test_chat_choose_allows_empty_question_when_bot_question_is_empty(monkeypatc
     result = service.chat_choose("5820480307", "", "Нет", confirm=True)
     assert result == {"status": "success", "clicked": True}
     assert seen["args"] == ("5820480307", "", "Нет")
+
+
+def test_inline_chatik_surface_is_supported_without_iframe():
+    class Node:
+        def __init__(self, qa="", count=1):
+            self.qa = qa
+            self._count = count
+            self.first = self
+
+        def count(self):
+            return self._count
+
+        def get_attribute(self, name):
+            return self.qa if name == "data-qa" else None
+
+        def inner_text(self):
+            return "Мои отклики Резюме"
+
+        def click(self):
+            pass
+
+        def wait_for(self, **_):
+            pass
+
+    class InlinePage:
+        url = "https://krasnoyarsk.hh.ru/applicant/negotiations"
+        frames = ()
+
+        def locator(self, selector):
+            if "chatik-opened-chat-" in selector:
+                return Node("chatik-opened-chat-5886666758", count=1)
+            return Node()
+
+        def goto(self, *_a, **_k):
+            pass
+
+        def wait_for_timeout(self, _):
+            pass
+
+    page = InlinePage()
+    surface = hh_chat.open_first_thread(page)
+    assert surface is page
+    assert hh_chat._surface_thread(surface) == "5886666758"
+    assert hh_chat._page_of(surface) is page
